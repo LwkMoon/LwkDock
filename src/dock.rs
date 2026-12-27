@@ -1,0 +1,408 @@
+//! The dock itself: what is in it, where everything lies, and how it looks.
+//! It knows nothing about windows on the screen, so it can also be drawn into
+//! a picture.
+
+use crate::apps::{self, Id, Win};
+use crate::gfx::*;
+use crate::motion::*;
+use crate::settings::{Pin, Settings};
+use crate::theme::*;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::core::Result;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Moon,
+    App,
+    /// The line between pinned apps and the others.
+    Rule,
+}
+
+pub struct Item {
+    pub kind: Kind,
+    pub pin: Pin,
+    pub pinned: bool,
+    pub windows: Vec<isize>,
+    pub bitmap: Option<ID2D1Bitmap1>,
+    pub grow: Spring,
+    hop: Option<Hop>,
+}
+
+struct Hop {
+    t: f32,
+    /// Hops until the app has more windows than this.
+    windows: usize,
+}
+
+/// Longest time an icon hops for an app that never shows a window.
+const PATIENCE: f32 = 8.0;
+
+impl Item {
+    fn new(kind: Kind, pin: Pin, pinned: bool) -> Self {
+        let mut grow = Spring::new(0.0, 17.0, 0.95);
+        grow.to = 1.0;
+        Self { kind, pin, pinned, windows: Vec::new(), bitmap: None, grow, hop: None }
+    }
+
+    pub fn name(&self) -> &str {
+        match self.kind {
+            Kind::Moon => "Start",
+            _ => &self.pin.name,
+        }
+    }
+}
+
+/// Sizes in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub s: f32,
+    pub icon: f32,
+    pub gap: f32,
+    pub pad: f32,
+    pub under: f32,
+    pub bar: f32,
+    pub margin: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Metrics {
+    pub fn new(settings: &Settings, s: f32, width: f32) -> Self {
+        let icon = settings.icon_size * s;
+        let (over, under, margin) = (8.0 * s, 11.0 * s, 8.0 * s);
+        // Room for the largest icon while it hops, and the name above it.
+        let height = margin + under + icon * (1.0 + settings.magnification) + (icon * HOP_HEIGHT).max(46.0 * s);
+        Self { s, icon, gap: 8.0 * s, pad: 7.0 * s, under, bar: over + icon + under, margin, width, height: height.ceil() }
+    }
+}
+
+const HOP_HEIGHT: f32 = 0.45;
+
+pub struct Dock {
+    pub items: Vec<Item>,
+    pub m: Metrics,
+    pub cursor: Spring,
+    pub hover: Spring,
+    /// 0 = up, 1 = away below the edge.
+    pub slide: Spring,
+    tip: Spring,
+    tip_text: String,
+    pub pressed: Option<usize>,
+    pub placed: Vec<Placed>,
+    pub bar: Rect,
+    /// How much larger icons get under the cursor.
+    pub gain: f32,
+    /// Size of an icon at rest, which can be less than asked for.
+    icon: f32,
+}
+
+impl Dock {
+    pub fn new(m: Metrics) -> Self {
+        Self {
+            items: vec![Item::new(Kind::Moon, Pin::default(), true)],
+            m,
+            cursor: Spring::new(0.0, 60.0, 1.0),
+            hover: Spring::new(0.0, 20.0, 1.0),
+            slide: Spring::new(1.0, 15.0, 0.95),
+            tip: Spring::new(0.0, 24.0, 1.0),
+            tip_text: String::new(),
+            pressed: None,
+            placed: Vec::new(),
+            bar: Rect::default(),
+            gain: 0.0,
+            icon: m.icon,
+        }
+    }
+
+    /// Brings the items in line with the pinned and the open apps. Returns those
+    /// that still need an icon.
+    pub fn sync(&mut self, pins: &[Pin], open: &[Win]) -> Vec<Pin> {
+        let mut want: Vec<(Kind, Pin, bool, Vec<isize>)> = vec![(Kind::Moon, Pin::default(), true, vec![])];
+        want.extend(pins.iter().map(|p| (Kind::App, p.clone(), true, vec![])));
+        let first_open = want.len();
+        for w in open {
+            match want.iter_mut().find(|(k, p, ..)| *k == Kind::App && (apps::belongs(p, &w.id) || same_app(p, &w.id))) {
+                Some((.., list)) => list.push(w.hwnd),
+                None => want.push((Kind::App, apps::from_window(&w.id), false, vec![w.hwnd])),
+            }
+        }
+        // `open` is sorted by last use, which changes all the time. New apps go
+        // to the end, the others keep their place.
+        let place = |p: &Pin| self.items.iter().position(|i| i.pin.path == p.path).unwrap_or(usize::MAX);
+        want[first_open..].sort_by_key(|(_, p, ..)| place(p));
+        if want.len() > first_open {
+            want.insert(first_open, (Kind::Rule, Pin::default(), false, vec![]));
+        }
+
+        let first_time = self.items.len() <= 1;
+        let mut old: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        let mut missing = Vec::new();
+        for (kind, pin, pinned, windows) in want {
+            let known = old.iter_mut().find(|o| o.as_ref().is_some_and(|i| i.kind == kind && i.pin.path == pin.path));
+            let mut item = known.and_then(Option::take).unwrap_or_else(|| Item::new(kind, pin.clone(), pinned));
+            if item.bitmap.is_none() && kind == Kind::App {
+                missing.push(pin.clone());
+            }
+            let name = if pin.name.is_empty() { std::mem::take(&mut item.pin.name) } else { pin.name.clone() };
+            item.pin = Pin { name, ..pin };
+            (item.pinned, item.windows) = (pinned, windows);
+            item.grow.to = 1.0;
+            if first_time {
+                item.grow.jump(1.0);
+            }
+            self.items.push(item);
+        }
+        // What is gone shrinks away where it was.
+        for (at, item) in old.into_iter().enumerate() {
+            if let Some(mut item) = item {
+                item.windows.clear();
+                item.hop = None;
+                item.grow.to = 0.0;
+                self.items.insert(at.min(self.items.len()), item);
+            }
+        }
+        self.pressed = None;
+        missing
+    }
+
+    pub fn start_hop(&mut self, i: usize) {
+        self.items[i].hop = Some(Hop { t: 0.0, windows: self.items[i].windows.len() });
+    }
+
+    pub fn moving(&self) -> bool {
+        [&self.cursor, &self.hover, &self.slide, &self.tip].iter().any(|s| s.moving())
+            || self.items.iter().any(|i| i.grow.moving() || i.hop.is_some())
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.cursor.step(dt, 0.2);
+        self.hover.step(dt, 0.002);
+        self.slide.step(dt, 0.002);
+        self.tip.step(dt, 0.01);
+        for i in &mut self.items {
+            i.grow.step(dt, 0.002);
+            if let Some(h) = &mut i.hop {
+                let before = (h.t / HOP) as u32;
+                h.t += dt;
+                // Only stops when it is back on the ground.
+                let done = i.windows.len() > h.windows || h.t > PATIENCE;
+                if done && (h.t / HOP) as u32 != before {
+                    i.hop = None;
+                }
+            }
+        }
+        self.items.retain(|i| i.grow.to > 0.0 || i.grow.moving());
+        self.layout();
+        // The name belongs to the icon under the cursor.
+        match self.pointed().filter(|_| self.hover.to > 0.0) {
+            Some(i) if !self.items[i].name().is_empty() => {
+                self.tip_text = self.items[i].name().to_string();
+                self.tip.to = 1.0;
+            }
+            _ => self.tip.to = 0.0,
+        }
+    }
+
+    pub fn layout(&mut self) {
+        let m = &self.m;
+        let slots = |icon: f32| -> Vec<Slot> {
+            let one = |i: &Item| Slot { width: if i.kind == Kind::Rule { 3.0 * m.s } else { icon }, grow: i.grow.x.max(0.0), swells: i.kind != Kind::Rule };
+            self.items.iter().map(one).collect()
+        };
+        // With very many apps, all icons get smaller, so that the row still fits.
+        let room = m.width - 2.0 * (m.pad + 12.0 * m.s) - m.icon;
+        let total: f32 = slots(m.icon).iter().map(|s| (s.width + m.gap) * s.grow).sum();
+        let icon = m.icon * (room / total).min(1.0);
+        let gain = self.hover.x.max(0.0);
+        let wave = Wave { cursor: self.cursor.x, amount: gain, gain: self.gain, reach: 2.7 * (icon + m.gap) };
+        self.placed = row(&slots(icon), m.gap, m.width / 2.0, &wave);
+        self.icon = icon;
+        let (l, r) = match (self.placed.first(), self.placed.last()) {
+            (Some(a), Some(b)) => (a.x, b.x + b.w),
+            _ => (m.width / 2.0, m.width / 2.0),
+        };
+        let down = self.slide.x * (m.bar + m.margin + 4.0 * m.s);
+        self.bar = Rect::new(l - m.pad, m.height - m.margin - m.bar + down, r - l + 2.0 * m.pad, m.bar);
+    }
+
+    pub fn pointed(&self) -> Option<usize> {
+        let x = self.cursor.to;
+        let i = self.placed.iter().position(|p| x >= p.x && x < p.x + p.w)?;
+        (self.items.get(i)?.kind != Kind::Rule).then_some(i)
+    }
+
+    /// Where icon `i` is drawn.
+    pub fn spot(&self, i: usize) -> Rect {
+        let (p, item) = (&self.placed[i], &self.items[i]);
+        let size = self.icon * p.scale * item.grow.x.clamp(0.0, 1.0);
+        let up = item.hop.as_ref().map_or(0.0, |h| hop(h.t) * self.m.icon * HOP_HEIGHT);
+        let r = Rect::new(p.x + (p.w - size) / 2.0, self.bar.bottom() - self.m.under - size - up, size, size);
+        // At rest on whole pixels, which keeps icons sharp.
+        if self.moving() { r } else { Rect::new(r.x.round(), r.y.round(), r.w.round(), r.h.round()) }
+    }
+
+    pub fn draw(&self, gfx: &Gfx, to: &Surface, scene: &Scene, theme: &Theme, settings: &Settings) -> Result<()> {
+        let (m, s) = (&self.m, self.m.s);
+        to.clear(gfx, [0.0; 4]);
+        if self.slide.x > 0.995 {
+            return Ok(());
+        }
+        let strength = theme.tint_range.0 + (theme.tint_range.1 - theme.tint_range.0) * settings.glass;
+        let glass = Glass {
+            view: [to.width as f32, to.height as f32],
+            scale: s,
+            radius: (m.bar * 0.32).min(24.0 * s),
+            slab: [self.bar.cx(), self.bar.cy(), self.bar.w / 2.0, self.bar.h / 2.0],
+            tint: fade(theme.tint, strength),
+            rim: theme.rim,
+            halo: theme.halo,
+            cursor: [self.cursor.x, self.bar.cy(), theme.glow * self.hover.x.clamp(0.0, 1.0), 0.0],
+            opacity: 1.0,
+            shadow: theme.shadow,
+            bend: 26.0,
+            unused: 0.0,
+        };
+        to.glass(gfx, &glass, scene);
+        to.draw(gfx, |c| {
+            for (i, item) in self.items.iter().enumerate() {
+                let r = self.spot(i);
+                let shown = item.grow.x.clamp(0.0, 1.0);
+                if item.kind == Kind::Rule {
+                    let h = self.icon * 0.72 * shown;
+                    let line = Rect::new((r.cx() - s / 2.0).round(), self.bar.cy() - h / 2.0, s.round().max(1.0), h);
+                    c.fill(line, 0.0, theme.rule);
+                    continue;
+                }
+                let opacity = shown * if self.pressed == Some(i) { 0.65 } else { 1.0 };
+                self.icon(c, item, r, opacity, theme, settings.tiles);
+                if !item.windows.is_empty() {
+                    c.dot(r.cx(), self.bar.bottom() - 5.5 * s, 2.0 * s, fade(theme.dot, shown));
+                }
+            }
+            if settings.labels && self.tip.x > 0.01 {
+                self.label(c, theme);
+            }
+        })
+    }
+
+    fn icon(&self, c: &Canvas, item: &Item, r: Rect, opacity: f32, theme: &Theme, tiles: bool) {
+        let radius = r.w * 0.235;
+        if item.kind == Kind::Moon {
+            // The crescent of LwkMoon, on a tile of night sky.
+            let line = (r.w * 0.022).max(1.0);
+            c.fill_gradient(r.grow(-r.w * 0.04), radius, fade(rgb(0x2A241B), opacity), fade(rgb(0x0C0A08), opacity));
+            c.outline(r.grow(-r.w * 0.04), radius, line, fade(AMBER, 0.45 * opacity));
+            c.moon(r.cx() - r.w * 0.02, r.cy() + r.w * 0.01, r.w * 0.27, fade(CREAM, opacity), fade(GOLD, opacity));
+            c.dot(r.cx() + r.w * 0.20, r.cy() - r.w * 0.17, r.w * 0.026, fade(CREAM, opacity));
+            return;
+        }
+        let Some(bitmap) = &item.bitmap else { return };
+        if tiles {
+            let tile = r.grow(-r.w * 0.04);
+            c.fill(tile, radius, fade(theme.tile, opacity));
+            if theme.dark {
+                c.outline(tile, radius, (r.w * 0.02).max(1.0), fade(AMBER, 0.22 * opacity));
+            }
+            c.image(bitmap, r.grow(-r.w * 0.17), opacity);
+        } else {
+            c.image(bitmap, r, opacity);
+        }
+    }
+
+    fn label(&self, c: &Canvas, theme: &Theme) {
+        let (Some(i), s) = (self.pointed(), self.m.s) else { return };
+        let (icon, a) = (self.spot(i), self.tip.x.clamp(0.0, 1.0));
+        let size = 13.0 * s;
+        let w = (c.gfx.text_width(&self.tip_text, size, true) + 22.0 * s).min(280.0 * s).ceil();
+        let h = 28.0 * s;
+        let x = (icon.cx() - w / 2.0).clamp(4.0 * s, (self.m.width - w - 4.0 * s).max(4.0 * s)).round();
+        let r = Rect::new(x, (icon.y - h - 9.0 * s + (1.0 - a) * 4.0 * s).max(0.0).round(), w, h);
+        c.fill(r, 9.0 * s, fade(theme.label, a));
+        c.outline(r, 9.0 * s, s.max(1.0), fade(theme.rim, 0.45 * a));
+        let inner = Rect::new(r.x + 10.0 * s, r.y - 0.5 * s, r.w - 20.0 * s, r.h);
+        c.text(&self.tip_text, inner, size, true, Align::Center, fade(theme.label_text, a));
+    }
+}
+
+/// For apps that are open but not pinned: the same app, not just the same program.
+fn same_app(p: &Pin, id: &Id) -> bool {
+    p.path == apps::from_window(id).path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pin(name: &str) -> Pin {
+        Pin { name: name.into(), path: format!("{name}.lnk"), exe: format!("C:\\{name}.exe"), app_id: String::new() }
+    }
+    fn win(hwnd: isize, name: &str) -> Win {
+        let id = Id { exe: format!("C:\\{name}.exe"), app_id: String::new() };
+        Win { hwnd, id, title: name.into(), minimized: false, rect: Default::default() }
+    }
+    fn dock() -> Dock {
+        Dock::new(Metrics::new(&Settings::default(), 1.0, 1366.0))
+    }
+    fn names(d: &Dock) -> Vec<String> {
+        let show = |i: &Item| match i.kind {
+            Kind::Rule => "|".to_string(),
+            Kind::Moon => "moon".to_string(),
+            Kind::App => i.pin.path.trim_start_matches("C:\\").split('.').next().unwrap().to_string(),
+        };
+        d.items.iter().filter(|i| i.grow.to > 0.0).map(show).collect()
+    }
+
+    #[test]
+    fn open_apps_join_their_pin_or_go_to_the_end() {
+        let mut d = dock();
+        d.sync(&[pin("a"), pin("b")], &[win(1, "b"), win(2, "x"), win(3, "b")]);
+        assert_eq!(names(&d), ["moon", "a", "b", "|", "x"]);
+        assert_eq!(d.items[2].windows, [1, 3]);
+    }
+
+    #[test]
+    fn order_stays_when_another_window_comes_to_the_front() {
+        let mut d = dock();
+        d.sync(&[], &[win(1, "x"), win(2, "y")]);
+        d.sync(&[], &[win(2, "y"), win(1, "x"), win(3, "z")]);
+        assert_eq!(names(&d), ["moon", "|", "x", "y", "z"]);
+    }
+
+    #[test]
+    fn closed_apps_shrink_away() {
+        let mut d = dock();
+        d.sync(&[pin("a")], &[win(1, "x")]);
+        d.sync(&[pin("a")], &[]);
+        assert_eq!(names(&d), ["moon", "a"]);
+        assert_eq!(d.items.len(), 4);
+        (0..120).for_each(|_| d.step(1.0 / 60.0));
+        assert_eq!(d.items.len(), 2);
+        assert!(!d.moving() || d.slide.moving());
+    }
+
+    #[test]
+    fn many_apps_still_fit_on_the_screen() {
+        let mut d = dock();
+        let pins: Vec<Pin> = (0..60).map(|i| pin(&format!("p{i}"))).collect();
+        d.gain = 1.0;
+        d.sync(&pins, &[]);
+        d.hover.jump(1.0);
+        for x in [20.0, 683.0, 1340.0] {
+            d.cursor.jump(x);
+            d.layout();
+            assert!(d.bar.x > -30.0 && d.bar.right() < 1396.0, "{:?}", d.bar);
+        }
+    }
+
+    #[test]
+    fn hops_until_the_window_is_there() {
+        let mut d = dock();
+        d.sync(&[pin("a")], &[]);
+        d.start_hop(1);
+        (0..60).for_each(|_| d.step(1.0 / 60.0));
+        assert!(d.items[1].hop.is_some());
+        d.sync(&[pin("a")], &[win(1, "a")]);
+        (0..40).for_each(|_| d.step(1.0 / 60.0));
+        assert!(d.items[1].hop.is_none());
+    }
+}

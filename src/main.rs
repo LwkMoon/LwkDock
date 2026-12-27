@@ -1,0 +1,55 @@
+#![windows_subsystem = "windows"]
+//! LwkDock: a lightweight liquid glass dock for Windows.
+
+#[macro_use]
+mod log;
+mod app;
+mod apps;
+mod autostart;
+mod dock;
+mod gfx;
+mod motion;
+mod picture;
+mod prefs;
+mod settings;
+mod shot;
+mod theme;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, w};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map(String::as_str);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    if first == Some("--shot") {
+        if let Err(e) = shot::take(&args[1..]) {
+            log!("shot: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Only one dock at a time. Opening it again shows the settings.
+    let _only = unsafe { CreateMutexW(None, true, w!("Local\\LwkDock.SingleInstance")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS || first == Some("--quit") {
+        let msg = if first == Some("--quit") { app::WM_QUIT_DOCK } else { app::WM_SETTINGS };
+        unsafe {
+            if let Ok(dock) = FindWindowW(app::VIEW_CLASS, None) {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(dock), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+    if let Err(e) = app::run(first == Some("--settings")) {
+        log!("stopped: {e}");
+        unsafe { MessageBoxW(None, &HSTRING::from(format!("LwkDock could not start.\n\n{e}")), w!("LwkDock"), MB_ICONERROR) };
+    }
+}
