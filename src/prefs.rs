@@ -3,9 +3,10 @@
 use crate::autostart;
 use crate::gfx::*;
 use crate::settings::{Hide, SIZES, Settings};
-use crate::theme::*;
+use crate::theme::{self, AMBER, CREAM, Color, GOLD, THEMES, fade, get, rgb};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -19,7 +20,7 @@ pub enum Control {
     Size,
     Magnify,
     Glass,
-    Hide(Hide),
+    When(Hide),
     Labels,
     Tiles,
     Autostart,
@@ -27,20 +28,8 @@ pub enum Control {
 }
 use Control::*;
 
-const ALL: [Control; 12] = [
-    Theme(0),
-    Theme(1),
-    Size,
-    Magnify,
-    Glass,
-    Hide(self::Hide::Smart),
-    Hide(self::Hide::Never),
-    Hide(self::Hide::Always),
-    Labels,
-    Tiles,
-    Autostart,
-    Quit,
-];
+const ALL: [Control; 12] =
+    [Theme(0), Theme(1), Size, Magnify, Glass, When(Hide::Smart), When(Hide::Never), When(Hide::Always), Labels, Tiles, Autostart, Quit];
 
 const LEFT: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * LEFT;
@@ -57,7 +46,7 @@ fn area(c: Control) -> Rect {
         Size => row(SLIDERS_TOP, 0.0),
         Magnify => row(SLIDERS_TOP, 1.0),
         Glass => row(SLIDERS_TOP, 2.0),
-        Hide(h) => Rect::new(LEFT + INNER - 14.0 - 288.0 + h as i32 as f32 * 96.0, REST_TOP + 7.0, 96.0, 30.0),
+        When(h) => Rect::new(LEFT + INNER - 14.0 - 288.0 + h as i32 as f32 * 96.0, REST_TOP + 7.0, 96.0, 30.0),
         Labels => row(REST_TOP, 1.0),
         Tiles => row(REST_TOP, 2.0),
         Autostart => row(REST_TOP, 3.0),
@@ -207,10 +196,7 @@ impl Prefs {
                 }
                 self.dirty = true;
                 let pressed = self.state.pressed.take();
-                if self.state.drag.take().is_none()
-                    && pressed.is_some()
-                    && pressed == under
-                {
+                if self.state.drag.take().is_none() && pressed.is_some() && pressed == under {
                     return self.press(pressed.unwrap(), settings);
                 }
             }
@@ -232,7 +218,7 @@ impl Prefs {
         self.dirty = true;
         match c {
             Theme(i) => settings.theme = THEMES[i].id.into(),
-            Hide(h) => settings.hide = h,
+            When(h) => settings.hide = h,
             Labels => settings.labels = !settings.labels,
             Tiles => settings.tiles = !settings.tiles,
             Autostart => {
@@ -314,7 +300,13 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
             sample(c, px(Rect::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, 88.0)), s, theme);
             text(theme.name, Rect::new(r.x + 14.0, r.y + 98.0, 160.0, 32.0), 13.5, true, Align::Left, t.text);
             let hovered = state.hover == Some(Theme(i));
-            let line = if chosen { t.accent } else if hovered { t.dim } else { t.line };
+            let line = if chosen {
+                t.accent
+            } else if hovered {
+                t.dim
+            } else {
+                t.line
+            };
             c.outline(px(r), 12.0 * s, if chosen { 2.0 * s } else { hair }, line);
             let (x, y) = ((r.right() - 22.0) * s, (r.y + 114.0) * s);
             if chosen {
@@ -349,13 +341,13 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
         }
 
         text("Hide the dock", Rect::new(LEFT + 14.0, REST_TOP, 160.0, ROW), 13.5, false, Align::Left, t.text);
-        let first = area(Hide(self::Hide::Smart));
+        let first = area(When(Hide::Smart));
         c.fill(px(Rect::new(first.x, first.y, 288.0, first.h)), 8.0 * s, t.page);
-        for (h, name) in [(self::Hide::Smart, "When covered"), (self::Hide::Never, "Never"), (self::Hide::Always, "Always")] {
-            let (r, on) = (area(Hide(h)), settings.hide == h);
+        for (h, name) in [(Hide::Smart, "When covered"), (Hide::Never, "Never"), (Hide::Always, "Always")] {
+            let (r, on) = (area(When(h)), settings.hide == h);
             if on {
                 c.fill(px(r.grow(-2.0)), 6.0 * s, t.accent);
-            } else if state.hover == Some(Hide(h)) {
+            } else if state.hover == Some(When(h)) {
                 c.fill(px(r.grow(-2.0)), 6.0 * s, t.line);
             }
             text(name, r, 12.5, on, Align::Center, if on { t.on_accent } else { t.text });
@@ -393,7 +385,7 @@ impl Rect {
 }
 
 /// A small dock in the colours of a theme.
-fn sample(c: &Canvas, r: Rect, s: f32, theme: &Theme) {
+fn sample(c: &Canvas, r: Rect, s: f32, theme: &theme::Theme) {
     let radius = 8.0 * s;
     if theme.dark {
         c.fill_gradient(r, radius, rgb(0x050404), rgb(0x2A1E0C));

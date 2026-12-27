@@ -206,7 +206,11 @@ impl Dock {
     pub fn layout(&mut self) {
         let m = &self.m;
         let slots = |icon: f32| -> Vec<Slot> {
-            let one = |i: &Item| Slot { width: if i.kind == Kind::Rule { 3.0 * m.s } else { icon }, grow: i.grow.x.max(0.0), swells: i.kind != Kind::Rule };
+            let one = |i: &Item| Slot {
+                width: if i.kind == Kind::Rule { 3.0 * m.s } else { icon },
+                grow: i.grow.x.max(0.0),
+                swells: i.kind != Kind::Rule,
+            };
             self.items.iter().map(one).collect()
         };
         // With very many apps, all icons get smaller, so that the row still fits.
@@ -338,7 +342,7 @@ mod tests {
     }
     fn win(hwnd: isize, name: &str) -> Win {
         let id = Id { exe: format!("C:\\{name}.exe"), app_id: String::new() };
-        Win { hwnd, id, title: name.into(), minimized: false, rect: Default::default() }
+        Win { hwnd, id, minimized: false, rect: Default::default() }
     }
     fn dock() -> Dock {
         Dock::new(Metrics::new(&Settings::default(), 1.0, 1366.0))

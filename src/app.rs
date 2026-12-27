@@ -483,12 +483,8 @@ impl App {
         let x = (l.0 as i16 as i32 - self.strip().left) as f32;
         if !self.on_pad {
             self.on_pad = true;
-            let mut t = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.pad,
-                dwHoverTime: 0,
-            };
+            let mut t =
+                TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.pad, dwHoverTime: 0 };
             unsafe {
                 let _ = TrackMouseEvent(&mut t);
             }

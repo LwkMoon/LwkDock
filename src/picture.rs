@@ -274,8 +274,7 @@ pub fn save_png(img: &Image, path: &str) -> Result<()> {
         frame.SetSize(img.width, img.height)?;
         let mut format = GUID_WICPixelFormat32bppPBGRA;
         frame.SetPixelFormat(&mut format)?;
-        let source =
-            wic.CreateBitmapFromMemory(img.width, img.height, &GUID_WICPixelFormat32bppPBGRA, img.width * 4, &img.pixels)?;
+        let source = wic.CreateBitmapFromMemory(img.width, img.height, &GUID_WICPixelFormat32bppPBGRA, img.width * 4, &img.pixels)?;
         frame.WriteSource(&WICConvertBitmapSource(&format, &source)?, std::ptr::null())?;
         frame.Commit()?;
         png.Commit()

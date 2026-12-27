@@ -24,7 +24,6 @@ pub struct Id {
 pub struct Win {
     pub hwnd: isize,
     pub id: Id,
-    pub title: String,
     pub minimized: bool,
     pub rect: RECT,
 }
@@ -84,8 +83,7 @@ fn look(w: HWND, known: &mut HashMap<isize, Id>) -> Option<Win> {
         }
         let mut buf = [0u16; 256];
         let n = GetWindowTextW(w, &mut buf);
-        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-        if title.is_empty() || matches!(class(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        if n <= 0 || matches!(class(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
             return None;
         }
         let id = match known.get(&(w.0 as isize)) {
@@ -103,7 +101,7 @@ fn look(w: HWND, known: &mut HashMap<isize, Id>) -> Option<Win> {
         if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect as *mut _ as _, size_of::<RECT>() as u32).is_err() {
             let _ = GetWindowRect(w, &mut rect);
         }
-        Some(Win { hwnd: w.0 as isize, id, title, minimized: IsIconic(w).as_bool(), rect })
+        Some(Win { hwnd: w.0 as isize, id, minimized: IsIconic(w).as_bool(), rect })
     }
 }
 

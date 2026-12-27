@@ -86,7 +86,6 @@ pub struct Gfx {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     dxgi: IDXGIFactory2,
-    d2d: ID2D1Factory1,
     d2d_device: ID2D1Device,
     composition: IDCompositionDevice,
     vertex: ID3D11VertexShader,
@@ -163,7 +162,6 @@ impl Gfx {
                 device,
                 context,
                 dxgi,
-                d2d,
                 write,
             })
         }
@@ -354,7 +352,12 @@ impl Surface {
             let c = &gfx.context;
             c.UpdateSubresource(&gfx.constants, 0, None, glass as *const _ as _, 0, 0);
             c.OMSetRenderTargets(Some(&[Some(self.view.clone())]), None);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: self.width as f32, Height: self.height as f32, MaxDepth: 1.0, ..Default::default() }]));
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
             c.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(None);
             c.VSSetShader(&gfx.vertex, None);
@@ -408,8 +411,13 @@ impl Surface {
     }
 
     pub fn bitmap(&self, img: &Image) -> Result<ID2D1Bitmap1> {
-        let props =
-            D2D1_BITMAP_PROPERTIES1 { pixelFormat: PIXELS, dpiX: 96.0, dpiY: 96.0, colorContext: ManuallyDrop::new(None), ..Default::default() };
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: PIXELS,
+            dpiX: 96.0,
+            dpiY: 96.0,
+            colorContext: ManuallyDrop::new(None),
+            ..Default::default()
+        };
         let size = D2D_SIZE_U { width: img.width, height: img.height };
         unsafe { self.context.CreateBitmap(size, Some(img.pixels.as_ptr() as _), img.width * 4, &props) }
     }

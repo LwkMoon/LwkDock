@@ -6,8 +6,17 @@ use std::{env, fs, path::Path, ptr};
 #[link(name = "d3dcompiler")]
 unsafe extern "system" {
     fn D3DCompile(
-        src: *const u8, len: usize, name: *const c_char, defines: *const c_void, include: *mut c_void, entry: *const c_char,
-        target: *const c_char, flags: u32, effect_flags: u32, code: *mut *mut c_void, errors: *mut *mut c_void,
+        src: *const u8,
+        len: usize,
+        name: *const c_char,
+        defines: *const c_void,
+        include: *mut c_void,
+        entry: *const c_char,
+        target: *const c_char,
+        flags: u32,
+        effect_flags: u32,
+        code: *mut *mut c_void,
+        errors: *mut *mut c_void,
     ) -> i32;
 }
 
@@ -30,7 +39,17 @@ fn shader(src: &[u8], entry: &str, target: &str) -> Vec<u8> {
     let (mut code, mut errors) = (ptr::null_mut(), ptr::null_mut());
     unsafe {
         let hr = D3DCompile(
-            src.as_ptr(), src.len(), ptr::null(), ptr::null(), ptr::null_mut(), e.as_ptr(), t.as_ptr(), OPTIMIZE_MOST, 0, &mut code, &mut errors,
+            src.as_ptr(),
+            src.len(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            e.as_ptr(),
+            t.as_ptr(),
+            OPTIMIZE_MOST,
+            0,
+            &mut code,
+            &mut errors,
         );
         assert!(hr >= 0, "glass.hlsl: {}", String::from_utf8_lossy(&blob(errors)));
         blob(code)

@@ -17,10 +17,12 @@ mod theme;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
+
+// In the `windows` crate this one call needs all of Win32_Security.
+windows_core::link!("kernel32.dll" "system" fn CreateMutexW(security: *const std::ffi::c_void, owner: BOOL, name: PCWSTR) -> HANDLE);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,7 +39,7 @@ fn main() {
         return;
     }
     // Only one dock at a time. Opening it again shows the settings.
-    let _only = unsafe { CreateMutexW(None, true, w!("Local\\LwkDock.SingleInstance")) };
+    let _only = unsafe { CreateMutexW(std::ptr::null(), true.into(), w!("Local\\LwkDock.SingleInstance")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS || first == Some("--quit") {
         let msg = if first == Some("--quit") { app::WM_QUIT_DOCK } else { app::WM_SETTINGS };
         unsafe {
