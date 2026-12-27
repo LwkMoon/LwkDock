@@ -19,6 +19,7 @@ impl App {
             l.sheet.close(true);
             return self.launcher_left();
         }
+        self.close_fan(true);
         self.close_peek();
         self.read_apps();
         // Connects to the index, which takes longer than typing a word.
@@ -143,6 +144,9 @@ impl App {
             if let Some(l) = &mut a.here.launch {
                 l.redraw();
             }
+            if let Some(f) = &mut a.here.fan {
+                f.sheet.dirty = true;
+            }
         });
     }
 
@@ -155,7 +159,7 @@ impl App {
         l.point_at(&place);
         if l.sheet.gone() {
             self.here.launch = None;
-            self.here.dock.quiet = false;
+            self.here.dock.quiet = self.here.fan.is_some();
             self.here.dirty = true;
             return Ok(());
         }
@@ -208,7 +212,7 @@ impl App {
     }
 
     /// The dock may go away again.
-    fn launcher_left(&mut self) {
+    pub(super) fn launcher_left(&mut self) {
         self.timer(LEAVE, STAY);
         self.check_cover();
     }
@@ -371,10 +375,16 @@ impl App {
                 let _ = ReleaseCapture();
             }
         }
+        self.carry(&f.path);
+        self.launcher_left();
+    }
+
+    /// Lets Windows carry a file, until the mouse button is let go.
+    pub(super) fn carry(&self, path: &str) {
         const COPY_OR_LINK: u32 = 1 | 4;
         let drag = || unsafe {
             OleInitialize(std::ptr::null()).ok()?;
-            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(&f.path), None)?;
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
             let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
             let mut did = 0;
             // Comes back when the mouse button is let go.
@@ -383,7 +393,6 @@ impl App {
         if let Err(e) = drag() {
             log!("dragging a file: {e}");
         }
-        self.launcher_left();
     }
 
     /// Where the app is in the dock.

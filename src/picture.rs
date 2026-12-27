@@ -215,6 +215,11 @@ pub fn icon(path: &str, size: i32) -> Option<Image> {
     Some(big)
 }
 
+/// A small picture of what is in a file, with the shape that it has.
+pub fn look(path: &str, size: i32) -> Option<Image> {
+    shell_image(path, size, SIIGBF_THUMBNAILONLY)
+}
+
 /// Rounds the corners of an icon that is a plain square, like those of many
 /// Store apps.
 pub fn round(img: &mut Image) {
@@ -246,9 +251,13 @@ fn used(img: &Image) -> f32 {
 }
 
 fn shell_icon(path: &str, size: i32) -> Option<Image> {
+    shell_image(path, size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+}
+
+fn shell_image(path: &str, size: i32, how: SIIGBF) -> Option<Image> {
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
-        let bitmap = factory.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let bitmap = factory.GetImage(SIZE { cx: size, cy: size }, how).ok()?;
         let mut info = BITMAP::default();
         GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as _));
         let (w, h) = (info.bmWidth, info.bmHeight.abs());
@@ -338,5 +347,24 @@ mod tests {
         let b = backdrop(Image { width: 37, height: 21, pixels: [10, 200, 90, 255].repeat(37 * 21) });
         assert_eq!((b.soft.width, b.soft.height), (10, 6));
         assert!(b.soft.pixels.as_chunks::<4>().0.iter().all(|p| *p == [10, 200, 90, 255]));
+    }
+
+    /// Asks Windows for a picture of a file, so only by hand.
+    #[test]
+    #[ignore]
+    fn photos_show_what_is_in_them() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let path = std::env::temp_dir().join(format!("lwkdock-look-{}.png", std::process::id()));
+        let photo = Image { width: 400, height: 200, pixels: [40, 160, 230, 255].repeat(400 * 200) };
+        save_png(&photo, &path.to_string_lossy()).unwrap();
+        let small = look(&path.to_string_lossy(), 48);
+        std::fs::remove_file(&path).unwrap();
+        let small = small.unwrap();
+        let middle = &small.pixels[((small.height / 2 * small.width + small.width / 2) * 4) as usize..][..3];
+        println!("{} x {}, {middle:?}", small.width, small.height);
+        assert!(small.width == 48 && small.height.abs_diff(24) <= 1);
+        assert!(middle.iter().zip([40, 160, 230]).all(|(a, b)| a.abs_diff(b) < 8));
     }
 }

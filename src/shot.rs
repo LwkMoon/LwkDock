@@ -1,4 +1,4 @@
-//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | center | rest] [key=value ...]`
+//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | center | fan | rest] [key=value ...]`
 //! draws the dock into a picture, without showing anything on the screen.
 
 use crate::app::{Screen, icon_size};
@@ -6,10 +6,34 @@ use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
 use crate::settings::{self, Settings, Size};
 use crate::status::{Network, Status};
-use crate::{apps, bar, center, files, find, launch, picture, prefs, system, theme, tray};
+use crate::{apps, bar, center, fan, files, find, launch, picture, prefs, system, theme, tray};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::core::Result;
+
+/// A file that is made up: which ones there really are is nobody's business.
+fn file(name: &str, days: u64) -> files::Item {
+    files::Item {
+        name: name.into(),
+        path: format!(r"C:\Users\me\Documents\{name}"),
+        folder: !name.contains('.'),
+        size: 0,
+        when: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400 + 60)),
+    }
+}
+
+/// Icons for files that are made up.
+fn file_icons(items: &[files::Item], shelf: &mut launch::Shelf, to: &Surface, size: i32) {
+    for (i, from) in items.iter().map(|i| (i, if i.folder { files::icon_source(i) } else { i.name.clone() })) {
+        let empty = std::env::temp_dir().join(&from);
+        let made = !i.folder && !empty.exists() && std::fs::write(&empty, "").is_ok();
+        let image = picture::icon(if i.folder { &from } else { empty.to_str().unwrap_or_default() }, size);
+        if made {
+            let _ = std::fs::remove_file(&empty);
+        }
+        shelf.icons.insert(i.icon(), image.and_then(|i| to.bitmap(&i).ok()));
+    }
+}
 
 pub fn take(args: &[String]) -> Result<()> {
     let out = args.first().ok_or(E_INVALIDARG)?;
@@ -82,6 +106,24 @@ pub fn take(args: &[String]) -> Result<()> {
         return picture::save_png(&all, out);
     }
 
+    if what == "fan" {
+        let some = ["To do.txt", "Moon.png", "Recipes", "Budget.txt", "Holiday by the sea, the best ones.jpg", "Guitar chords.txt", "Song.mp3", "Letters"];
+        let items: Vec<_> = some.iter().map(|n| file(n, 1)).collect();
+        // `items=0`, for a picture of an empty folder.
+        let items = if args.iter().any(|a| a == "items=0") { Vec::new() } else { items };
+        let place = fan::Place { x: (screen.all.left + screen.all.right) / 2, bottom: screen.work.bottom - 60, work: screen.work, s: screen.scale };
+        let news = fan::News { folder: String::new(), count: if items.is_empty() { 0 } else { items.len() + 34 }, items: Some(items.clone()) };
+        let (mut state, at) = fan::State::new(&gfx, &place, &news);
+        state.settle(Some(1));
+        let to = Surface::memory(&gfx, picture::wide(&at) as u32, picture::high(&at) as u32)?;
+        let mut shelf = launch::Shelf::default();
+        file_icons(&items, &mut shelf, &to, (launch::ICON * screen.scale) as i32);
+        fan::paint(&gfx, &to, screen.scale, theme::get(&s.theme), &state, &shelf)?;
+        let mut all = picture::wallpaper(screen.all, at).sharp;
+        picture::over(&mut all, &to.read(&gfx)?, 0, 0);
+        return picture::save_png(&all, out);
+    }
+
     if matches!(what, "launcher" | "search" | "files") {
         // Only apps that come with Windows: what else is installed is nobody's
         // business.
@@ -104,25 +146,9 @@ pub fn take(args: &[String]) -> Result<()> {
         }
         let mut state = launch::State::new(launch::HEIGHT, 120.0);
         state.fill(&shelf, &["Notepad", "Photos", "Calculator", "Paint", "Settings", "Microsoft Edge"].map(String::from));
-        // Made up, for the same reason.
-        let file = |name: &str, days: u64| files::Item {
-            name: name.into(),
-            path: format!(r"C:\Users\me\Documents\{name}"),
-            folder: !name.contains('.'),
-            size: 0,
-            when: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400 + 60)),
-        };
         let some = ["Camping", "Letters", "Recipes", "Budget.txt", "Calendar 2027.pdf", "Guitar chords.txt", "Holiday.jpg", "Moon.png", "To do.txt"];
         let items: Vec<_> = some.iter().zip([2, 40, 9, 1, 3, 75, 130, 5, 0]).map(|(n, d)| file(n, d)).collect();
-        for (i, from) in items.iter().map(|i| (i, if i.folder { files::icon_source(i) } else { i.name.clone() })) {
-            let empty = std::env::temp_dir().join(&from);
-            let made = !i.folder && !empty.exists() && std::fs::write(&empty, "").is_ok();
-            let image = picture::icon(if i.folder { &from } else { empty.to_str().unwrap_or_default() }, size(launch::ICON));
-            if made {
-                let _ = std::fs::remove_file(&empty);
-            }
-            shelf.icons.insert(i.icon(), image.and_then(|i| to.bitmap(&i).ok()));
-        }
+        file_icons(&items, &mut shelf, &to, size(launch::ICON));
         if what == "search" {
             state.ask("ca".into(), &shelf);
             state.take_found("ca", &[file("Camping", 0), file("Calendar 2027.pdf", 0)], &shelf);

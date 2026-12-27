@@ -11,6 +11,7 @@ mod center;
 mod clipboard;
 mod dock;
 mod edge;
+mod fan;
 mod files;
 mod find;
 mod gfx;

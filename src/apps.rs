@@ -355,6 +355,16 @@ pub fn pin_of(path: &str) -> Option<Pin> {
     Some(pin)
 }
 
+/// The folder that a pin stands for, also through a shortcut. One in the network
+/// can take very long to answer, so those are left to the file manager.
+pub fn folder_of(pin: &Pin) -> Option<String> {
+    let may = |p: &&String| {
+        let end = p.to_lowercase();
+        !p.is_empty() && !p.starts_with(r"\\") && !p.starts_with("shell:") && !end.ends_with(".exe") && !end.ends_with(".lnk")
+    };
+    [&pin.path, &pin.exe].into_iter().filter(may).find(|p| Path::new(p).is_dir()).cloned()
+}
+
 pub fn dropped_files(drop: WPARAM) -> Vec<String> {
     unsafe {
         let drop = HDROP(drop.0 as _);
@@ -475,6 +485,17 @@ mod tests {
         let opera = pin(r"C:\Opera GX\launcher.exe", "");
         assert!(belongs(&opera, &id(r"C:\Opera GX\120.0\opera.exe", "")));
         assert!(!belongs(&opera, &id(r"C:\Opera GX Other\opera.exe", "")));
+    }
+
+    #[test]
+    fn folders_are_told_from_apps() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let made = |path: &str, exe: &str| Pin { path: path.into(), exe: exe.into(), ..Default::default() };
+        assert_eq!(folder_of(&made(&dir, "")), Some(dir.clone()));
+        assert_eq!(folder_of(&made(r"C:\x.lnk", &dir)), Some(dir));
+        assert_eq!(folder_of(&made(r"C:\Windows\notepad.exe", r"C:\Windows\notepad.exe")), None);
+        assert_eq!(folder_of(&made(r"shell:AppsFolder\x", "")), None);
+        assert_eq!(folder_of(&made(r"\\server\share", "")), None);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::bar::Bar;
 use crate::center::Center;
 use crate::dock::*;
 use crate::edge::{self, Zone};
+use crate::fan::{Fan, MOST, News};
 use crate::files;
 use crate::find::{self, Used};
 use crate::gfx::*;
@@ -30,6 +31,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 mod center;
+mod fan;
 mod keys;
 mod start;
 mod top;
@@ -52,6 +54,7 @@ const PEEK_CLASS: PCWSTR = w!("LwkDock.Peek");
 const BAR_CLASS: PCWSTR = w!("LwkDock.Bar");
 const LAUNCH_CLASS: PCWSTR = w!("LwkDock.Launcher");
 const CENTER_CLASS: PCWSTR = w!("LwkDock.Center");
+const FAN_CLASS: PCWSTR = w!("LwkDock.Folder");
 
 pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
@@ -83,6 +86,7 @@ const OUTSIDE: usize = 11;
 const BESIDE: usize = 12;
 const NEWS: usize = 13;
 const HOLD: usize = 14;
+const ASIDE: usize = 15;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -262,6 +266,8 @@ enum Job {
     /// An icon for the launcher: what it is known by, and where it comes from.
     Tile(launch::Missing, i32),
     Folder(Option<String>),
+    /// The newest files of a folder in the dock.
+    Newest(String),
 }
 
 enum Done {
@@ -271,6 +277,7 @@ enum Done {
     Status(Status),
     Apps(Vec<find::Entry>, Vec<files::Place>),
     Folder(Option<String>, Vec<files::Item>),
+    Newest(News),
     /// Files for a query.
     Found(String, Vec<files::Item>),
     Tile(String, i32, Option<Image>),
@@ -296,8 +303,17 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
                     let items = path.as_deref().map_or_else(files::recent, files::list);
                     Done::Folder(path, items)
                 }
+                Job::Newest(folder) => {
+                    let (items, count) = files::newest(&folder, MOST);
+                    Done::Newest(News { folder, items, count })
+                }
                 Job::Tile((id, from), size) => {
-                    let mut image = if files::away(&from) { None } else { picture::icon(&from, size) };
+                    let mut image = match id.starts_with(files::LOOK) {
+                        true if files::in_the_cloud(&from) => None,
+                        true => picture::look(&from, size),
+                        false if files::away(&from) => None,
+                        false => picture::icon(&from, size),
+                    };
                     image.iter_mut().for_each(picture::round);
                     Done::Tile(id, size, image)
                 }
@@ -405,6 +421,9 @@ struct Panel {
     bar_wall: Option<(Scene, bool)>,
     launch: Option<Launcher>,
     center: Option<Center>,
+    fan: Option<Fan>,
+    /// The folder that it will show.
+    asked: Option<fan::Asked>,
 }
 
 impl Panel {
@@ -448,6 +467,8 @@ impl Panel {
             bar_wall: None,
             launch: None,
             center: None,
+            fan: None,
+            asked: None,
         })
     }
 
@@ -455,7 +476,8 @@ impl Panel {
         let peek = self.peek.as_ref().map(|p| p.window);
         let launch = self.launch.as_ref().map(|l| l.sheet.window);
         let center = self.center.as_ref().map(|c| c.sheet.window);
-        [Some(self.view), Some(self.pad), peek, launch, center, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
+        let fan = self.fan.as_ref().map(|f| f.sheet.window);
+        [Some(self.view), Some(self.pad), peek, launch, center, fan, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
     }
 
     /// Something has to be drawn, and can be.
@@ -464,13 +486,14 @@ impl Panel {
             || self.peek.as_ref().is_some_and(Peek::busy)
             || self.launch.as_ref().is_some_and(|l| l.busy() || l.sheet.gone())
             || self.center.as_ref().is_some_and(|c| c.sheet.busy() || c.sheet.gone())
+            || self.fan.as_ref().is_some_and(|f| f.busy() || f.sheet.gone())
             || self.bar_wall.is_some() && self.bar.as_ref().is_some_and(|b| b.dirty)
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        (self.peek, self.launch, self.center) = (None, None, None);
+        (self.peek, self.launch, self.center, self.fan) = (None, None, None, None);
         (self.live, self.bar, self.surface) = (None, None, None);
         unsafe {
             let _ = DestroyWindow(self.pad);
@@ -529,7 +552,7 @@ pub fn run(show_settings: bool) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default();
-        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA), (CENTER_CLASS, PAD_EXTRA)] {
+        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA), (CENTER_CLASS, PAD_EXTRA), (FAN_CLASS, PAD_EXTRA)] {
             let c = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
                 hInstance: instance,
@@ -721,7 +744,7 @@ impl App {
         if let (Some(b), Some((wall, bright))) = (self.here.bar.as_mut().filter(|b| b.dirty), &self.here.bar_wall) {
             drawn = drawn.and(b.draw(&self.gfx, wall, *bright, theme, self.settings.glass));
         }
-        if let Err(e) = drawn.and_then(|_| self.draw_launcher()).and_then(|_| self.draw_center()) {
+        if let Err(e) = drawn.and_then(|_| self.draw_launcher()).and_then(|_| self.draw_center()).and_then(|_| self.draw_fan()) {
             self.lost(e);
         }
     }
@@ -847,7 +870,7 @@ impl App {
         self.each(|a| {
             let p = &mut a.here;
             (p.surface, p.peek, p.live, p.wall, p.photo, p.bar_wall) = (None, None, None, None, None, None);
-            (p.launch, p.center) = (None, None);
+            (p.launch, p.center, p.fan) = (None, None, None);
             p.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
             if let Some(b) = &mut p.bar {
                 b.forget_surface();
@@ -900,8 +923,9 @@ impl App {
 
     /// Decides whether the dock is out or away.
     fn show_or_hide(&mut self) {
-        // The launcher hangs on it.
-        let held = self.here.launch.as_ref().is_some_and(|l| !l.sheet.closing);
+        // The launcher or the fan hangs on it.
+        let held = self.here.launch.as_ref().is_some_and(|l| !l.sheet.closing)
+            || self.here.fan.as_ref().is_some_and(|f| !f.sheet.closing);
         let away = self.game
             || !held && match self.settings.hide {
                 Hide::Never => self.here.full && !self.here.called,
@@ -991,11 +1015,12 @@ impl App {
         self.stop(LEAVE);
         if !self.hidden() {
             self.here.called = true;
-            // Icons do not swell into the launcher.
-            self.here.dock.hover.to = self.here.launch.is_none() as i32 as f32;
+            // Icons do not swell into what is above them.
+            self.here.dock.hover.to = (self.here.launch.is_none() && self.here.fan.is_none()) as i32 as f32;
         }
         self.here.dirty = true;
         self.launcher_stays();
+        self.fan_stays();
 
         let far = (at.0 - self.here.pressed_at.0).abs().max((at.1 - self.here.pressed_at.1).abs()) as f32 > 6.0 * self.here.dock.m.s;
         if let Some(i) = self.here.dock.pressed.filter(|i| far && self.here.dock.items[*i].kind == Kind::App) {
@@ -1025,6 +1050,7 @@ impl App {
         }
         self.here.on_pad = false;
         self.launcher_waits(launch::PATIENCE);
+        self.fan_waits(launch::PATIENCE);
         self.here.dock.pressed = None;
         // The cursor may be on its way to the windows above.
         if self.here.peek.is_none() {
@@ -1059,7 +1085,7 @@ impl App {
     /// Looks which windows the cursor asks for.
     fn aim(&mut self) {
         let item = self.here.dock.pointed().map(|i| &self.here.dock.items[i]);
-        let wanted = item.filter(|i| self.settings.previews && self.here.launch.is_none() && !i.windows.is_empty()).map(|i| i.pin.path.clone());
+        let wanted = item.filter(|i| self.settings.previews && self.here.launch.is_none() && self.here.fan.is_none() && !i.windows.is_empty()).map(|i| i.pin.path.clone());
         if wanted != self.here.peek_at {
             self.here.peek_at = wanted;
             self.timer(PEEK, if self.here.peek.is_some() { 90 } else { REST_ON_ICON });
@@ -1100,7 +1126,7 @@ impl App {
     fn close_peek(&mut self) {
         self.stop(PEEK);
         self.here.peek = None;
-        (self.here.on_peek, self.here.dock.quiet) = (false, self.here.launch.is_some());
+        (self.here.on_peek, self.here.dock.quiet) = (false, self.here.launch.is_some() || self.here.fan.is_some());
     }
 
     fn handle_peek(&mut self, m: Msg) {
@@ -1248,7 +1274,17 @@ impl App {
         edge::watch(zones);
     }
 
-    fn click(&mut self, i: usize) {
+    /// `by_key`: with a number instead of the mouse.
+    fn click(&mut self, i: usize, by_key: bool) {
+        let item = &self.here.dock.items[i];
+        if item.kind == Kind::App
+            && item.windows.is_empty()
+            && let Some(folder) = apps::folder_of(&item.pin)
+        {
+            return self.toggle_fan(i, folder, by_key);
+        }
+        // The launcher brings back what was in front, so that has to be there.
+        self.close_fan(self.here.dock.items[i].kind == Kind::Moon);
         // The order of the windows may be a moment old.
         let open = apps::windows(&mut self.known);
         let item = &self.here.dock.items[i];
@@ -1423,6 +1459,9 @@ impl App {
         if self.here.center.as_ref().is_some_and(|c| c.sheet.window == window) {
             return self.handle_center(m);
         }
+        if self.here.fan.as_ref().is_some_and(|f| f.sheet.window == window) {
+            return self.handle_fan(m);
+        }
         let mouse = (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.msg) || matches!(m.msg, WM_MOUSELEAVE | WM_CAPTURECHANGED);
         if mouse && window != self.here.pad {
             // From a window that is gone by now.
@@ -1452,7 +1491,7 @@ impl App {
                     && self.here.dock.pointed() == Some(i)
                 {
                     self.close_peek();
-                    self.click(i);
+                    self.click(i, false);
                 }
             }
             WM_MBUTTONUP if !self.hidden() => {
@@ -1510,6 +1549,7 @@ impl App {
                     NEWS => self.center_news(),
                     HOLD => self.hold_timer(),
                     OUTSIDE => self.launcher_timer(),
+                    ASIDE => self.fan_timer(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
                 }
@@ -1589,6 +1629,11 @@ impl App {
                         self.shelf.recent = items.clone();
                     }
                     self.each(|a| a.launcher_hears(|l, _| l.state.fill_folder(&path, &items)));
+                    continue;
+                }
+                Done::Newest(news) => {
+                    log!("the newest of {}", news.count);
+                    self.each(|a| a.take_news(news.clone()));
                     continue;
                 }
                 Done::Found(query, items) => {

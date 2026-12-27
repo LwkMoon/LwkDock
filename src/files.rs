@@ -6,6 +6,7 @@
 
 use crate::apps::take;
 use std::ffi::c_void;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::System::Com::*;
@@ -36,6 +37,16 @@ impl Item {
         if matches!(end.as_str(), "exe" | "lnk" | "ico" | "url") { self.path.clone() } else { format!(".{end}") }
     }
 
+    /// What the picture of a photo or a video is known by. It has another one
+    /// after it was changed.
+    pub fn look(&self) -> Option<String> {
+        const SEEN: [&str; 14] =
+            ["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "tif", "tiff", "mp4", "mov", "mkv", "avi", "webm"];
+        let end = Path::new(&self.name).extension()?.to_string_lossy().to_lowercase();
+        let when = self.when.and_then(|w| w.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        (!self.folder && SEEN.contains(&end.as_str())).then(|| format!("{LOOK}{when}:{}", self.path))
+    }
+
     /// The name of the folder it lies in.
     pub fn parent(&self) -> String {
         let up = Path::new(&self.path).parent();
@@ -43,12 +54,20 @@ impl Item {
     }
 }
 
+/// Before the names from `Item::look`.
+pub const LOOK: &str = "look:";
+
 /// Whether a file is only in the cloud: looking into it would download it.
-pub fn away(path: &str) -> bool {
+pub fn in_the_cloud(path: &str) -> bool {
     use std::os::windows::fs::MetadataExt;
     const NOT_HERE: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000;
+    std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & NOT_HERE != 0)
+}
+
+/// The same for the icon, which most files do not have in them.
+pub fn away(path: &str) -> bool {
     let own = path.rsplit('.').next().is_some_and(|e| ["exe", "ico", "lnk", "url"].iter().any(|o| e.eq_ignore_ascii_case(o)));
-    own && !path.starts_with("shell:") && std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & NOT_HERE != 0)
+    own && !path.starts_with("shell:") && in_the_cloud(path)
 }
 
 /// Where an icon is taken from, for the path of a file with it.
@@ -87,24 +106,44 @@ pub fn places() -> Vec<Place> {
     list
 }
 
-/// What is in a folder. Takes a moment.
-pub fn list(folder: &str) -> Vec<Item> {
+/// What is in a folder. `when` picks the time that counts.
+fn read_folder(folder: &str, when: impl Fn(&Metadata) -> Option<SystemTime>) -> Option<Vec<Item>> {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN: u32 = 2 | 4;
     let mut all = Vec::new();
-    match std::fs::read_dir(folder) {
-        // Reading the details of a file here needs no other look at the disk.
-        Ok(entries) => {
-            for e in entries.flatten() {
-                if let Ok(m) = e.metadata()
-                    && m.file_attributes() & HIDDEN == 0
-                {
-                    all.push(Item::new(&e.path(), m.is_dir() || e.path().is_dir(), m.len(), m.modified().ok()));
-                }
-            }
+    let entries = std::fs::read_dir(folder).inspect_err(|e| log!("folder: {e}")).ok()?;
+    // Reading the details of a file here needs no other look at the disk.
+    for e in entries.flatten() {
+        if let Ok(m) = e.metadata()
+            && m.file_attributes() & HIDDEN == 0
+        {
+            all.push(Item::new(&e.path(), m.is_dir() || e.path().is_dir(), m.len(), when(&m)));
         }
-        Err(e) => log!("folder: {e}"),
     }
+    Some(all)
+}
+
+/// The newest things in a folder, and how many there are in all. None if it
+/// cannot be read. What was copied or downloaded can be older than its place
+/// here, so both times count.
+pub fn newest(folder: &str, most: usize) -> (Option<Vec<Item>>, usize) {
+    let Some(mut all) = read_folder(folder, |m| m.modified().ok().max(m.created().ok())) else { return (None, 0) };
+    all.retain(|i| !unfinished(&i.name));
+    let count = all.len();
+    sort(&mut all, true);
+    all.truncate(most);
+    (Some(all), count)
+}
+
+/// A download that is still running, or a note that an app left to itself.
+fn unfinished(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.starts_with("~$") || [".crdownload", ".part", ".partial", ".opdownload", ".tmp"].iter().any(|e| name.ends_with(e))
+}
+
+/// What is in a folder. Takes a moment.
+pub fn list(folder: &str) -> Vec<Item> {
+    let mut all = read_folder(folder, |m| m.modified().ok()).unwrap_or_default();
     let newest = known(&FOLDERID_Downloads).is_some_and(|d| d.as_os_str().eq_ignore_ascii_case(folder));
     sort(&mut all, newest);
     all.truncate(2000);
@@ -396,6 +435,24 @@ mod tests {
         assert_eq!(item("a.PDF", false).icon(), ".pdf");
         assert_eq!(item("a.pdf", true).icon(), "folder");
         assert_eq!(item("a.exe", false).icon(), r"C:\Users\me\Documents\a.exe");
+    }
+
+    #[test]
+    fn the_newest_come_first() {
+        let dir = std::env::temp_dir().join(format!("lwkdock-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Folder")).unwrap();
+        let back = |s| SystemTime::now() + std::time::Duration::from_secs(s);
+        for (name, s) in [("a.txt", 100), ("b.png", 300), ("c.zip.crdownload", 400), ("~$d.docx", 500), ("e.txt", 200)] {
+            std::fs::File::create(dir.join(name)).unwrap().set_modified(back(s)).unwrap();
+        }
+        let path = dir.to_string_lossy().into_owned();
+        let (items, count) = newest(&path, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let items = items.unwrap();
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["b.png", "e.txt", "a.txt"]);
+        assert_eq!(count, 4);
+        assert!(items[0].look().is_some_and(|l| l.starts_with(LOOK) && l.ends_with("b.png")) && items[1].look().is_none());
+        assert_eq!(newest(&path, 3), (None, 0), "it is gone");
     }
 
     /// Asks this PC, so only by hand. Says how much was found, not what.

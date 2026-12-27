@@ -49,6 +49,6 @@ impl App {
             }
         });
         winkey::have_a_word();
-        if new { self.open(i) } else { self.click(i) }
+        if new { self.open(i) } else { self.click(i, true) }
     }
 }

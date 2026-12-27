@@ -294,6 +294,16 @@ impl Dock {
         self.bar = Rect::new(l - m.pad, m.height - m.margin - m.bar + down, r - l + 2.0 * m.pad, m.bar);
     }
 
+    /// The middle of icon `i` once nothing swells any more.
+    pub fn rest(&mut self, i: usize) -> f32 {
+        let hover = std::mem::replace(&mut self.hover.x, 0.0);
+        self.layout();
+        let x = self.placed[i].x + self.placed[i].w / 2.0;
+        self.hover.x = hover;
+        self.layout();
+        x
+    }
+
     /// The apps that a number opens, in the order they have in the dock.
     pub fn numbered(&self) -> impl Iterator<Item = usize> {
         let app = |i: &usize| self.items[*i].kind == Kind::App && self.items[*i].grow.to > 0.0;

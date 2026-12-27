@@ -39,6 +39,18 @@ Click the moon or tap the Windows key, and a panel of glass grows out of the doc
 
 Folders open in whatever Windows opens them with, so LwkExplorer works if it is the default.
 
+## Folders in the dock
+
+Drop a folder on the dock, for example Downloads. A click on it fans out what is newest in there.
+
+![A folder in the dock](docs/folder.png)
+
+- Click a file to open it, or drag it out to another window, which gets a copy.
+- Photos and videos show a small picture of what is in them.
+- The button at the end opens the whole folder, in whatever Windows opens folders with. A middle click on the folder in the dock does the same right away.
+- Up to ten files, fewer on a low screen. Hidden files and unfinished downloads are left out.
+- The arrow keys and Enter work too. Another click or Escape closes it, and it goes away by itself a second after the cursor left it.
+
 ## The control centre
 
 Click the small arrow in the menu bar, next to the network. It needs the menu bar to be switched on.
@@ -70,6 +82,7 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | | |
 |---|---|
 | Click an app | Opens it, brings it to the front, or minimises it. With several windows, each click shows the next one. |
+| Click a folder | Its newest files. A middle click opens the folder itself. |
 | Middle-click an app | New window |
 | Rest on an app | Its windows as live pictures: click one to show it, or its cross to close it |
 | Drag an app | Moves it. Pull it up and off the dock to remove it, or drag an open app over the line to keep it. |
@@ -93,6 +106,7 @@ Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open e
 - While a program that runs as administrator is in front, Windows does not show key presses to other apps, so there the key opens the Windows Start menu, and numbers go by the Windows taskbar.
 - Files are found with the search index of Windows, in your own user folder. Folders that are left out of the index are not searched.
 - While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
+- Files that are only in the cloud show a plain icon, as a picture of them would download them. Folders in the network open in a window right away.
 - Live glass needs Windows 10 version 2004 or newer. Before that, it is the photo too.
 - The control centre shows the hidden icons next to the clock. With the taskbar put away, it shows the others too, apart from those that are in the menu bar anyway.
 - There is no official way to those icons. It works in Windows 10. Newer versions of Windows 11 keep them where other apps cannot get at them, and then that part is left out.
