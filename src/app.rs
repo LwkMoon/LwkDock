@@ -638,14 +638,15 @@ impl App {
             }
         }
         drop(old);
+        // Before the wallpaper, which takes longer to load.
+        if self.ticking != self.settings.menu_bar {
+            self.tick();
+        }
         self.each(|a| {
             if let Err(e) = a.fit_bar().and_then(|_| a.fit_screen()) {
                 a.lost(e);
             }
         });
-        if self.ticking != self.settings.menu_bar {
-            self.tick();
-        }
         self.refresh();
     }
 
