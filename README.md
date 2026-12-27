@@ -2,6 +2,8 @@
 
 A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native Rust, no installer, no admin rights, never goes online.
 
+**[Website](https://dock.lwkmoon.dev)** &middot; [Releases](https://github.com/LwkMoon/LwkDock/releases)
+
 ![The dock in the Gold Moon theme](docs/gold-moon.png)
 
 ## Download
