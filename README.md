@@ -2,6 +2,8 @@
 
 A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native Rust, no installer, no admin rights, never goes online.
 
+![The dock in the Gold Moon theme](docs/gold-moon.png)
+
 ## What it does
 
 - Bends and blurs your wallpaper through real glass, with a bright rim and a light that follows the cursor
@@ -17,6 +19,10 @@ A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native
 | **Gold Moon** | Near-black glass, gold rim and glow |
 | **Clear** | Pale see-through glass with a white rim |
 
+![The dock in the Clear theme](docs/clear.png)
+
+![The settings window](docs/settings.png)
+
 Switch between them in the settings: right-click the moon, or start `lwkdock.exe` again.
 
 ## Use it
@@ -30,6 +36,12 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | Right-click the moon | Settings, quit |
 
 Settings are kept in `%APPDATA%\LwkDock\settings.json`.
+
+## Good to know
+
+- It lives on the main screen only.
+- Over an open window, the glass shows a photo of it taken as the dock comes up, so what moves behind it stands still in the glass.
+- `lwkdock --quit` closes a running dock.
 
 ## Build it
 

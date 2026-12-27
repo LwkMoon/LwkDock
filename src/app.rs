@@ -89,6 +89,12 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
         }
         INBOX.with_borrow_mut(|q| q.push(Msg { window: window.0 as isize, msg, w, l }));
     }
+    if matches!(msg, WM_SETTINGS | WM_QUIT_DOCK) {
+        // The loop in `run` waits for as long as a menu is open.
+        unsafe {
+            let _ = EndMenu();
+        }
+    }
     match msg {
         WM_MOUSEACTIVATE if pad => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),

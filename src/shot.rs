@@ -40,7 +40,10 @@ pub fn take(args: &[String]) -> Result<()> {
     let mut dock = Dock::new(m);
     dock.gain = s.magnification;
     dock.slide.jump(0.0);
-    for pin in dock.sync(&pins, &apps::windows(&mut HashMap::new())) {
+    // Only pinned apps: what else is open is nobody's business.
+    let mut open = apps::windows(&mut HashMap::new());
+    open.retain(|w| pins.iter().any(|p| apps::belongs(p, &w.id)));
+    for pin in dock.sync(&pins, &open) {
         let image = picture::icon(&pin.path, icon_size(&m, &s));
         if let Some(item) = dock.items.iter_mut().find(|i| i.kind == Kind::App && i.pin.path == pin.path) {
             item.bitmap = image.and_then(|i| to.bitmap(&i).ok());
