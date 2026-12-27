@@ -155,7 +155,7 @@ impl App {
             at.left + 6,
             at.bottom,
             &[
-                (START, "Start menu"),
+                (START, "Launcher"),
                 (TASKS, "Task Manager"),
                 (WINDOWS, "Windows settings"),
                 (0, ""),
@@ -169,16 +169,13 @@ impl App {
             ],
         );
         match chosen {
-            START => press_windows_key(),
+            START => self.toggle_launcher(),
             TASKS => apps::open("taskmgr.exe"),
             WINDOWS => apps::open("ms-settings:"),
             SETTINGS => self.open_settings(),
             QUIT => self.quit = true,
-            LOCK => unsafe {
-                let _ = LockWorkStation();
-            },
-            // Takes until the PC wakes up again.
-            SLEEP => drop(std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) })),
+            LOCK => lock(),
+            SLEEP => sleep(),
             RESTART => leave("Restart this PC now?", "/r"),
             OFF => leave("Shut down this PC now?", "/s"),
             _ => {}
@@ -186,8 +183,19 @@ impl App {
     }
 }
 
+pub(super) fn lock() {
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+pub(super) fn sleep() {
+    // Takes until the PC wakes up again.
+    std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
+}
+
 /// Asks first. Apps with unsaved work can still stop it.
-fn leave(question: &'static str, how: &'static str) {
+pub(super) fn leave(question: &'static str, how: &'static str) {
     std::thread::spawn(move || {
         let look = MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND;
         if unsafe { MessageBoxW(None, &HSTRING::from(question), w!("LwkDock"), look) } == IDOK {
@@ -200,7 +208,7 @@ fn leave(question: &'static str, how: &'static str) {
 }
 
 /// Shows a menu that hangs down from a place. Returns what was chosen, or 0.
-fn popup(owner: HWND, x: i32, y: i32, items: &[(usize, &str)]) -> usize {
+pub(super) fn popup(owner: HWND, x: i32, y: i32, items: &[(usize, &str)]) -> usize {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         for (id, text) in items {

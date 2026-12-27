@@ -10,7 +10,9 @@ use crate::apps::{self, Id, hwnd};
 use crate::bar::Bar;
 use crate::dock::*;
 use crate::edge::{self, Zone};
+use crate::find::{self, Used};
 use crate::gfx::*;
+use crate::launch::{Launcher, Shelf};
 use crate::live::Live;
 use crate::peek::{Hit, Peek, Place};
 use crate::picture::{self, Backdrop, Image, high, wide};
@@ -24,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
+mod start;
 mod top;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -42,6 +45,7 @@ const PAD_CLASS: PCWSTR = w!("LwkDock.Pad");
 const PREFS_CLASS: PCWSTR = w!("LwkDock.Settings");
 const PEEK_CLASS: PCWSTR = w!("LwkDock.Peek");
 const BAR_CLASS: PCWSTR = w!("LwkDock.Bar");
+const LAUNCH_CLASS: PCWSTR = w!("LwkDock.Launcher");
 
 pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
@@ -66,6 +70,7 @@ const COVER: usize = 6;
 const PEEK: usize = 7;
 const TICK: usize = 8;
 const AWAY: usize = 9;
+const APPS: usize = 10;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -105,6 +110,8 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
             | WM_MBUTTONUP
             | WM_RBUTTONUP
             | WM_KEYDOWN
+            | WM_CHAR
+            | WM_ACTIVATE
             | WM_TIMER
             | WM_CLOSE
             | WM_DISPLAYCHANGE
@@ -237,6 +244,10 @@ enum Job {
     /// Looks whether there is something in the Recycle Bin.
     Bin,
     Status,
+    /// The list of all installed apps.
+    Apps,
+    /// The icon of one of them, by its id.
+    Tile(String, i32),
 }
 
 enum Done {
@@ -244,6 +255,8 @@ enum Done {
     Wallpaper(Backdrop, RECT),
     Bin(bool),
     Status(Status),
+    Apps(Vec<find::Entry>),
+    Tile(String, i32, Option<Image>),
 }
 
 /// Icons and wallpapers take a while, so another thread loads them.
@@ -259,6 +272,12 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
                 Job::Icon(pin, size) => Done::Icon(pin.path.clone(), picture::icon(&pin.path, size), apps::name_of(&pin)),
                 Job::Bin => Done::Bin(apps::bin_full()),
                 Job::Status => Done::Status(status::read()),
+                Job::Apps => Done::Apps(find::installed()),
+                Job::Tile(id, size) => {
+                    let mut image = picture::icon(&format!("shell:AppsFolder\\{id}"), size);
+                    image.iter_mut().for_each(picture::round);
+                    Done::Tile(id, size, image)
+                }
                 Job::Wallpaper(screen, strip) => Done::Wallpaper(picture::wallpaper(screen, strip), strip),
             };
             if outbox.send(result).is_err() {
@@ -308,6 +327,7 @@ struct Panel {
     bar: Option<Bar>,
     /// The wallpaper behind the menu bar, and whether it is a light one.
     bar_wall: Option<(Scene, bool)>,
+    launch: Option<Launcher>,
 }
 
 impl Panel {
@@ -349,25 +369,28 @@ impl Panel {
             last: None,
             bar: None,
             bar_wall: None,
+            launch: None,
         })
     }
 
     fn owns(&self, window: HWND) -> bool {
         let peek = self.peek.as_ref().map(|p| p.window);
-        [Some(self.view), Some(self.pad), peek, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
+        let launch = self.launch.as_ref().map(|l| l.window);
+        [Some(self.view), Some(self.pad), peek, launch, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
     }
 
     /// Something has to be drawn, and can be.
     fn busy(&self) -> bool {
         self.wall.is_some() && (self.dirty || self.dock.moving())
             || self.peek.as_ref().is_some_and(Peek::busy)
+            || self.launch.as_ref().is_some_and(|l| l.busy() || l.gone())
             || self.bar_wall.is_some() && self.bar.as_ref().is_some_and(|b| b.dirty)
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        (self.peek, self.live, self.bar, self.surface) = (None, None, None, None);
+        (self.peek, self.launch, self.live, self.bar, self.surface) = (None, None, None, None, None);
         unsafe {
             let _ = DestroyWindow(self.pad);
             let _ = DestroyWindow(self.view);
@@ -388,6 +411,10 @@ struct App {
     icon_px: i32,
     jobs: Sender<Job>,
     done: Receiver<Done>,
+    /// The same for what the launcher needs, so the dock never waits for it.
+    slow_jobs: Sender<Job>,
+    slow_done: Receiver<Done>,
+    shelf: Shelf,
     known: HashMap<isize, Id>,
     hooks: Vec<HWINEVENTHOOK>,
     front_hook: Option<(u32, HWINEVENTHOOK)>,
@@ -411,7 +438,7 @@ pub fn run(show_settings: bool) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default();
-        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA)] {
+        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA)] {
             let c = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
                 hInstance: instance,
@@ -436,6 +463,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         NEW_TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         edge::start(view, WM_EDGE);
         let (jobs, done) = worker(view.0 as isize);
+        let (slow_jobs, slow_done) = worker(view.0 as isize);
         let mut app = App {
             instance,
             gfx: Gfx::new()?,
@@ -446,6 +474,9 @@ pub fn run(show_settings: bool) -> Result<()> {
             icon_px: 0,
             jobs,
             done,
+            slow_jobs,
+            slow_done,
+            shelf: Shelf { used: Used::load(), ..Default::default() },
             known: HashMap::new(),
             hooks: Vec::new(),
             front_hook: None,
@@ -475,6 +506,8 @@ pub fn run(show_settings: bool) -> Result<()> {
         // Last, as Windows can take a while for it. Also brings the taskbar back if
         // the last time ended badly.
         main_timer(AWAY, 300);
+        // Not while everything else starts.
+        main_timer(APPS, 4000);
         if show_settings {
             app.open_settings();
         }
@@ -513,12 +546,14 @@ impl App {
                     if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                         break;
                     }
+                    let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
                         return;
                     }
+                    let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
@@ -582,7 +617,7 @@ impl App {
         if let (Some(b), Some((wall, bright))) = (self.here.bar.as_mut().filter(|b| b.dirty), &self.here.bar_wall) {
             drawn = drawn.and(b.draw(&self.gfx, wall, *bright, theme, self.settings.glass));
         }
-        if let Err(e) = drawn {
+        if let Err(e) = drawn.and_then(|_| self.draw_launcher()) {
             self.lost(e);
         }
     }
@@ -704,9 +739,11 @@ impl App {
 
     fn repair(&mut self) {
         self.broken = false;
+        self.shelf.icons.clear();
         self.each(|a| {
             let p = &mut a.here;
             (p.surface, p.peek, p.live, p.wall, p.photo, p.bar_wall) = (None, None, None, None, None, None);
+            p.launch = None;
             p.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
             if let Some(b) = &mut p.bar {
                 b.forget_surface();
@@ -759,8 +796,10 @@ impl App {
 
     /// Decides whether the dock is out or away.
     fn show_or_hide(&mut self) {
+        // The launcher hangs on it.
+        let held = self.here.launch.as_ref().is_some_and(|l| !l.closing);
         let away = self.game
-            || match self.settings.hide {
+            || !held && match self.settings.hide {
                 Hide::Never => self.here.full && !self.here.called,
                 Hide::Smart => (self.here.covered || self.here.full) && !self.here.called,
                 Hide::Always => !self.here.called,
@@ -848,7 +887,8 @@ impl App {
         self.stop(LEAVE);
         if !self.hidden() {
             self.here.called = true;
-            self.here.dock.hover.to = 1.0;
+            // Icons do not swell into the launcher.
+            self.here.dock.hover.to = self.here.launch.is_none() as i32 as f32;
         }
         self.here.dirty = true;
 
@@ -913,7 +953,7 @@ impl App {
     /// Looks which windows the cursor asks for.
     fn aim(&mut self) {
         let item = self.here.dock.pointed().map(|i| &self.here.dock.items[i]);
-        let wanted = item.filter(|i| self.settings.previews && !i.windows.is_empty()).map(|i| i.pin.path.clone());
+        let wanted = item.filter(|i| self.settings.previews && self.here.launch.is_none() && !i.windows.is_empty()).map(|i| i.pin.path.clone());
         if wanted != self.here.peek_at {
             self.here.peek_at = wanted;
             self.timer(PEEK, if self.here.peek.is_some() { 90 } else { REST_ON_ICON });
@@ -954,7 +994,7 @@ impl App {
     fn close_peek(&mut self) {
         self.stop(PEEK);
         self.here.peek = None;
-        (self.here.on_peek, self.here.dock.quiet) = (false, false);
+        (self.here.on_peek, self.here.dock.quiet) = (false, self.here.launch.is_some());
     }
 
     fn handle_peek(&mut self, m: Msg) {
@@ -1106,7 +1146,7 @@ impl App {
         let open = apps::windows(&mut self.known);
         let item = &self.here.dock.items[i];
         match item.kind {
-            Kind::Moon => return press_windows_key(),
+            Kind::Moon => return self.toggle_launcher(),
             Kind::Bin => return apps::open(apps::BIN),
             _ => {}
         }
@@ -1134,6 +1174,7 @@ impl App {
         const QUIT: usize = 5;
         const EMPTY: usize = 6;
         const TASKBAR: usize = 7;
+        const WINDOWS: usize = 8;
         const WINDOW: usize = 100;
         self.close_peek();
         let bin = i.is_some_and(|i| self.here.dock.items[i].kind == Kind::Bin);
@@ -1168,6 +1209,9 @@ impl App {
                     add(EMPTY, "Empty Recycle Bin...");
                 }
             } else {
+                if i.is_some() {
+                    add(WINDOWS, "Windows Start menu");
+                }
                 if self.settings.replace_taskbar {
                     add(TASKBAR, "Show the taskbar for a moment");
                 }
@@ -1194,6 +1238,7 @@ impl App {
         match (chosen, i) {
             (SETTINGS, _) => self.open_settings(),
             (TASKBAR, _) => taskbar::lend(),
+            (WINDOWS, _) => press_windows_key(),
             (QUIT, _) => self.quit = true,
             (OPEN, _) if bin => apps::open(apps::BIN),
             (EMPTY, _) => apps::empty_bin(),
@@ -1264,6 +1309,14 @@ impl App {
         }
         if self.here.bar.as_ref().is_some_and(|b| b.window == window) {
             return self.handle_bar(m);
+        }
+        if self.here.launch.as_ref().is_some_and(|l| l.window == window) {
+            return self.handle_launcher(m);
+        }
+        let mouse = (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.msg) || matches!(m.msg, WM_MOUSELEAVE | WM_CAPTURECHANGED);
+        if mouse && window != self.here.pad {
+            // From a window that is gone by now.
+            return;
         }
         if m.msg == NEW_TASKBAR.get() {
             taskbar::hide_again();
@@ -1339,6 +1392,7 @@ impl App {
                     WALLPAPER => self.each(Self::ask_wallpaper),
                     TICK => self.tick(),
                     AWAY => self.apply_taskbar(),
+                    APPS => self.read_apps(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
                 }
@@ -1392,7 +1446,7 @@ impl App {
 
     /// Takes what the worker has ready.
     fn collect(&mut self) {
-        while let Ok(done) = self.done.try_recv() {
+        while let Ok(done) = self.done.try_recv().or_else(|_| self.slow_done.try_recv()) {
             match done {
                 Done::Icon(path, image, name) => self.each(|a| {
                     let p = &mut a.here;
@@ -1407,6 +1461,14 @@ impl App {
                 Done::Wallpaper(b, strip) => self.each(|a| a.take_wallpaper(&b, strip)),
                 Done::Bin(full) => self.each(|a| a.here.dock.bin_full = full),
                 Done::Status(s) => self.status = s,
+                Done::Apps(list) => {
+                    self.take_apps(list);
+                    continue;
+                }
+                Done::Tile(id, size, image) => {
+                    self.take_tile(id, size, image);
+                    continue;
+                }
             }
             self.each(|a| a.here.dirty = true);
         }

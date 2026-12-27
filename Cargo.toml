@@ -1,6 +1,6 @@
 [package]
 name = "lwkdock"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "A lightweight liquid glass dock for Windows, in black and gold"
 license = "MIT"

@@ -1,5 +1,6 @@
 //! Which apps are open, which are pinned, and what to do with their windows.
 
+use crate::find::Entry;
 use crate::settings::Pin;
 use std::collections::HashMap;
 use std::path::Path;
@@ -316,6 +317,27 @@ pub fn shortcut(path: &str) -> Pin {
         log!("{path}: {e}");
     }
     pin
+}
+
+/// An app of the Start menu.
+pub fn pin_of_app(entry: &Entry) -> Pin {
+    let path = entry.path();
+    let exe = || unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(&path), None).ok()?;
+        item.GetString(&PKEY_Link_TargetParsingPath).ok().map(take)
+    };
+    Pin { name: entry.name.clone(), exe: exe().unwrap_or_default(), app_id: entry.id.clone(), path }
+}
+
+/// Whether both stand for the same app.
+pub fn same_pin(a: &Pin, b: &Pin) -> bool {
+    let same = |a: &str, b: &str| !a.is_empty() && a.eq_ignore_ascii_case(b);
+    if same(&a.path, &b.path) || same(&a.app_id, &b.app_id) {
+        return true;
+    }
+    // Two apps can be the same program with other orders, like the web apps of a
+    // browser. Then their names tell them apart.
+    same(&a.exe, &b.exe) && (a.app_id.is_empty() || b.app_id.is_empty() || same(&a.name, &b.name))
 }
 
 /// A file that was let go over the dock, if it can be opened from there.

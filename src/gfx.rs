@@ -89,7 +89,7 @@ pub struct Glass {
     pub opacity: f32,
     pub shadow: f32,
     pub bend: f32,
-    pub unused: f32,
+    pub tail: f32,
 }
 
 /// What lies behind the glass, on the graphics card.
@@ -337,7 +337,7 @@ impl Gfx {
             let layout = self.write.CreateTextLayout(&wide, &self.format(size, bold.into(), Align::Left)?, 10_000.0, 100.0)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
-            Result::Ok(m.width)
+            Result::Ok(m.widthIncludingTrailingWhitespace)
         };
         measure().unwrap_or(0.0)
     }
@@ -376,7 +376,7 @@ pub struct Surface {
     view: ID3D11RenderTargetView,
     context: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
-    _target: Option<(IDCompositionTarget, IDCompositionVisual)>,
+    target: Option<(IDCompositionTarget, IDCompositionVisual)>,
 }
 
 impl Surface {
@@ -435,7 +435,7 @@ impl Surface {
             // ClearType needs an opaque background.
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = context.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            Ok(Self { width, height, swap, texture, view: view.ok_or(E_FAIL)?, context, brush, _target: target })
+            Ok(Self { width, height, swap, texture, view: view.ok_or(E_FAIL)?, context, brush, target })
         }
     }
 
@@ -461,6 +461,19 @@ impl Surface {
         match &self.swap {
             Some(s) => unsafe { s.Present(1, DXGI_PRESENT(0)).ok() },
             None => Ok(()),
+        }
+    }
+
+    /// Scales the whole window around a point, and fades it.
+    pub fn pose(&self, gfx: &Gfx, scale: f32, (x, y): (f32, f32), opacity: f32) -> Result<()> {
+        let Some((_, visual)) = &self.target else { return Ok(()) };
+        unsafe {
+            let still = 1.0 - scale;
+            visual.SetTransform2(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: x * still, M32: y * still })?;
+            let effect = gfx.composition.CreateEffectGroup()?;
+            effect.SetOpacity2(opacity)?;
+            visual.SetEffect(&effect)?;
+            gfx.composition.Commit()
         }
     }
 
@@ -546,6 +559,15 @@ impl Canvas<'_> {
 
     pub fn image(&self, bitmap: &ID2D1Bitmap1, r: Rect, opacity: f32) {
         unsafe { self.surface.context.DrawBitmap(bitmap, Some(&r.d2d()), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+    }
+
+    /// Draws only inside of `r`.
+    pub fn clip(&self, r: Rect, f: impl FnOnce()) {
+        unsafe {
+            self.surface.context.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+            f();
+            self.surface.context.PopAxisAlignedClip();
+        }
     }
 
     /// Makes a part see-through again.

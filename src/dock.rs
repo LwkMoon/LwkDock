@@ -391,7 +391,7 @@ impl Dock {
             opacity: 1.0,
             shadow: theme.shadow,
             bend: 26.0,
-            unused: 0.0,
+            tail: 0.0,
         };
         to.glass(gfx, &glass, scene);
         to.draw(gfx, |c| {

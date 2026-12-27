@@ -13,7 +13,7 @@ cbuffer Glass : register(b0) {
     float opacity;
     float shadow;
     float bend;     // how far the rim shifts what is behind it
-    float unused;
+    float tail;     // where a tip points down from the slab, or 0
 };
 
 Texture2D sharp : register(t0);
@@ -27,7 +27,16 @@ float4 cover(uint id : SV_VertexID) : SV_Position {
 
 float distance_to(float2 p) {
     float2 q = abs(p) - slab.zw + radius;
-    return length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
+    float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - radius;
+    if (tail > 0) {
+        // A square on its corner, that flows into the lower edge.
+        float2 t = abs(p - float2(tail - slab.x, slab.w));
+        float e = (t.x + t.y - 10 * scale) * 0.7071;
+        float k = 7 * scale;
+        float h = max(k - abs(d - e), 0) / k;
+        d = min(d, e) - h * h * k / 4;
+    }
+    return d;
 }
 
 float3 behind(float2 px, float blur) {

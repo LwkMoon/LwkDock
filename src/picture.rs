@@ -215,6 +215,24 @@ pub fn icon(path: &str, size: i32) -> Option<Image> {
     Some(big)
 }
 
+/// Rounds the corners of an icon that is a plain square, like those of many
+/// Store apps.
+pub fn round(img: &mut Image) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let solid = |x: usize, y: usize| img.pixels[(y * w + x) * 4 + 3] > 250;
+    if w < 8 || h < 8 || ![(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)].iter().all(|c| solid(c.0, c.1)) {
+        return;
+    }
+    let r = w.min(h) as f32 * 0.22;
+    for (i, p) in img.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let far = |v: f32, size: f32| (r - v).max(v - (size - r)).max(0.0);
+        let out = far(x, w as f32).hypot(far(y, h as f32)) - r;
+        let keep = (0.5 - out).clamp(0.0, 1.0);
+        p.iter_mut().for_each(|c| *c = (*c as f32 * keep).round() as u8);
+    }
+}
+
 /// How much of the width or height is not empty.
 fn used(img: &Image) -> f32 {
     let (w, h) = (img.width as usize, img.height as usize);
@@ -291,6 +309,19 @@ pub fn save_png(img: &Image, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_square_icons_get_round_corners() {
+        let at = |i: &Image, x: usize, y: usize| i.pixels[(y * 48 + x) * 4 + 3];
+        let mut square = Image { width: 48, height: 48, pixels: vec![255; 48 * 48 * 4] };
+        round(&mut square);
+        assert_eq!((at(&square, 0, 0), at(&square, 47, 47), at(&square, 24, 0), at(&square, 24, 24)), (0, 0, 255, 255));
+        let mut other = Image { width: 48, height: 48, pixels: vec![255; 48 * 48 * 4] };
+        other.pixels[(48 + 1) * 4 + 3] = 0;
+        let before = other.pixels.clone();
+        round(&mut other);
+        assert_eq!(other.pixels, before);
+    }
 
     #[test]
     fn wallpaper_fits_like_windows_does_it() {

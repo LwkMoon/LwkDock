@@ -12,6 +12,12 @@ fn open() -> Option<HKEY> {
     unsafe { (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_READ | KEY_WRITE, &mut key) == ERROR_SUCCESS).then_some(key) }
 }
 
+/// A trial copy with its own settings runs beside the real one, and must leave
+/// its entry alone.
+fn trial() -> bool {
+    std::env::var_os("LWKDOCK_DIR").is_some()
+}
+
 pub fn is_enabled() -> bool {
     let Some(key) = open() else { return false };
     unsafe {
@@ -24,6 +30,9 @@ pub fn is_enabled() -> bool {
 /// The exe moved (or was installed elsewhere): point "Start with Windows"
 /// at this copy. Does nothing when it's off.
 pub fn repair() {
+    if trial() {
+        return;
+    }
     let Some(key) = open() else { return };
     let current = unsafe {
         let mut size = 0u32;
@@ -42,6 +51,9 @@ pub fn repair() {
 }
 
 pub fn set_enabled(enabled: bool) {
+    if trial() {
+        return;
+    }
     let Some(key) = open() else { return };
     unsafe {
         if enabled {

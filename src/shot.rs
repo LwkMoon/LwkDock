@@ -1,4 +1,4 @@
-//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | rest] [key=value ...]`
+//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | rest] [key=value ...]`
 //! draws the dock into a picture, without showing anything on the screen.
 
 use crate::app::{Screen, icon_size};
@@ -6,7 +6,7 @@ use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
 use crate::settings::{self, Settings, Size};
 use crate::status::{Network, Status};
-use crate::{apps, bar, picture, prefs, theme};
+use crate::{apps, bar, find, launch, picture, prefs, theme};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::core::Result;
@@ -53,6 +53,38 @@ pub fn take(args: &[String]) -> Result<()> {
         let scene = gfx.scene(&back.sharp, &back.soft)?;
         bar::sample(&gfx, &to, screen.scale, &shown, (&scene, picture::bright(&back.soft)), theme::get(&s.theme), s.glass)?;
         return picture::save_png(&to.read(&gfx)?, out);
+    }
+
+    if what == "launcher" || what == "search" {
+        // Only apps that come with Windows: what else is installed is nobody's
+        // business.
+        const KNOWN: &str = "Alarms & Clock,Calculator,Calendar,Camera,Character Map,Command Prompt,Control Panel,File Explorer,Mail,Maps,\
+            Microsoft Edge,Microsoft Store,Movies & TV,Notepad,Paint,Photos,Remote Desktop Connection,Settings,Snipping Tool,Sticky Notes,\
+            Task Manager,Voice Recorder,Weather,Windows PowerShell,Windows Security,WordPad,Magnifier,Run,Resource Monitor,Disk Cleanup";
+        let mut shelf = launch::Shelf { read: Some(std::time::Instant::now()), ..Default::default() };
+        shelf.list = find::installed();
+        shelf.list.retain(|e| KNOWN.split(',').any(|k| k.trim() == e.name));
+        let (w, h) = launch::outside(540.0);
+        let size = |v: f32| (v * screen.scale).ceil() as i32;
+        let left = (screen.all.left + screen.all.right - size(w)) / 2;
+        let at = RECT { left, right: left + size(w), top: screen.work.bottom - 60 - size(h), bottom: screen.work.bottom - 60 };
+        let to = Surface::memory(&gfx, size(w) as u32, size(h) as u32)?;
+        for e in &shelf.list {
+            let mut image = picture::icon(&e.path(), size(launch::ICON));
+            image.iter_mut().for_each(picture::round);
+            shelf.icons.insert(e.id.clone(), image.and_then(|i| to.bitmap(&i).ok()));
+        }
+        let mut state = launch::State::new(540.0, 120.0);
+        state.fill(&shelf, &["Notepad", "Photos", "Calculator", "Paint", "Settings", "Microsoft Edge"].map(String::from));
+        if what == "search" {
+            state.ask("ca".into(), &shelf);
+        }
+        let back = picture::wallpaper(screen.all, at);
+        let scene = gfx.scene(&back.sharp, &back.soft)?;
+        launch::paint(&gfx, &to, screen.scale, &scene, (theme::get(&s.theme), s.glass), &state, &shelf)?;
+        let mut all = back.sharp;
+        picture::over(&mut all, &to.read(&gfx)?, 0, 0);
+        return picture::save_png(&all, out);
     }
 
     let width = picture::wide(&screen.work);

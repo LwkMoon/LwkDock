@@ -23,6 +23,20 @@ Two things are off until you want them:
 
 ![The menu bar](docs/menu-bar.png)
 
+## The launcher
+
+Click the moon and a panel of glass grows out of the dock, in place of the Windows Start menu.
+
+![The launcher](docs/launcher.png) ![Searching in it](docs/launcher-search.png)
+
+- Just type: it finds apps and pages of the Windows settings, and works out sums like `12*(3+4)`. Enter opens the first result, or copies the sum.
+- The apps you open most are at the top, then all of them from A to Z. Uninstallers, manuals and links only show up when you search for them.
+- Drag an app down to the dock to keep it there, or right-click it.
+- Lock, sleep, restart and shut down are in the lower right corner. The last two ask first.
+- The arrow keys, Page Up and Page Down work too. Escape clears the search, then closes the launcher.
+
+Folders open in whatever Windows opens them with, so LwkExplorer works if it is the default.
+
 ## Themes
 
 | Theme | Look |
@@ -46,12 +60,12 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | Drag an app | Moves it. Pull it up and off the dock to remove it, or drag an open app over the line to keep it. |
 | Drop a file | Apps, shortcuts and folders are added. On the Recycle Bin, files are thrown away. |
 | Right-click an app | Its windows, new window, keep in or remove from the dock, close |
-| Click the moon | Windows Start menu |
-| Right-click the moon | Settings, quit, and the taskbar for a moment if it is put away |
-| Click the moon in the menu bar | Start menu, Task Manager, settings, lock, sleep, restart, shut down |
+| Click the moon | The launcher |
+| Right-click the moon | The Windows Start menu, settings, quit, and the taskbar for a moment if it is put away |
+| Click the moon in the menu bar | The launcher, Task Manager, settings, lock, sleep, restart, shut down |
 | Scroll over the volume | Louder or quieter |
 
-Settings are kept in `%APPDATA%\LwkDock\settings.json`.
+Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open each app from the launcher in `launcher.json` next to it.
 
 ## Good to know
 
@@ -74,7 +88,7 @@ cargo build --release
 lwkdock --shot out.png gold-moon 0.5
 ```
 
-The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, and `bar` the menu bar.
+The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, `bar` the menu bar, and `launcher` and `search` the launcher.
 
 ## License
 
