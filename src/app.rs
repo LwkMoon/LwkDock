@@ -651,7 +651,8 @@ impl App {
         let r = self.strip();
         let (w, h) = (wide(&r) as u32, high(&r) as u32);
         if self.here.surface.as_ref().is_none_or(|s| (s.width, s.height) != (w, h)) {
-            (self.here.surface, self.here.photo, self.here.live, self.here.wall) = (None, None, None, None);
+            // The old wallpaper does until the new part of it is there.
+            (self.here.surface, self.here.photo, self.here.live) = (None, None, None);
             self.here.surface = Some(Surface::window(&self.gfx, self.here.view, w, h)?);
         }
         if self.here.wall.is_none() || r != self.here.strip {

@@ -141,7 +141,10 @@ impl Bar {
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut data);
             data.rc.bottom = data.rc.top + height;
-            SHAppBarMessage(ABM_SETPOS, &mut data);
+            // Windows moves everything else about when this is called.
+            if data.rc != self.at {
+                SHAppBarMessage(ABM_SETPOS, &mut data);
+            }
             let (r, w) = (data.rc, data.rc.right - data.rc.left);
             // Just below the notch, which hangs over the middle of the bar.
             SetWindowPos(self.window, Some(notch.unwrap_or(HWND_TOPMOST)), r.left, r.top, w, height, SWP_NOACTIVATE)?;
