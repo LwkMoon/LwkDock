@@ -42,7 +42,7 @@ pub fn take(args: &[String]) -> Result<()> {
     if let Some(id) = args.get(1) {
         s.theme = id.clone();
     }
-    let mut numbers = false;
+    let (mut numbers, mut news) = (false, Vec::new());
     for a in args.iter().skip(3) {
         match a.split_once('=') {
             Some(("size", "small")) => s.size = Size::Small,
@@ -50,6 +50,8 @@ pub fn take(args: &[String]) -> Result<()> {
             Some(("glass", v)) => s.glass = v.parse().unwrap_or(s.glass),
             Some(("tiles", v)) => s.tiles = v == "1",
             Some(("numbers", v)) => numbers = v == "1",
+            // `news=2:3`: the second app has three.
+            Some(("news", v)) => news.extend(v.split_once(':').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<u32>().ok()?)))),
             _ => {}
         }
     }
@@ -217,6 +219,11 @@ pub fn take(args: &[String]) -> Result<()> {
             if item.pin.name.is_empty() {
                 item.pin.name = apps::name_of(&pin);
             }
+        }
+    }
+    for (i, n) in news {
+        if let Some(item) = dock.items.get_mut(i) {
+            (item.call.to, item.news) = (1.0, n);
         }
     }
     dock.layout();

@@ -7,6 +7,7 @@ mod app;
 mod apps;
 mod autostart;
 mod bar;
+mod calls;
 mod center;
 mod clipboard;
 mod dock;

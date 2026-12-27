@@ -446,6 +446,17 @@ pub fn start(exe: &str, with: &str, dir: &str) -> Result<()> {
     if r.0 as isize > 32 { Ok(()) } else { Err(Error::from_thread()) }
 }
 
+pub fn title(w: isize) -> String {
+    let mut buf = [0u16; 200];
+    let n = unsafe { GetWindowTextW(hwnd(w), &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// The window that a dialog belongs to, or the window itself.
+pub fn owner(w: isize) -> isize {
+    unsafe { GetAncestor(hwnd(w), GA_ROOTOWNER).0 as isize }
+}
+
 pub fn show(w: isize) {
     unsafe {
         if IsIconic(hwnd(w)).as_bool() {

@@ -59,11 +59,7 @@ impl App {
         let of = i.map(|i| self.name_in_menu(i));
         let groups = match i.map(|i| &self.here.dock.items[i]) {
             Some(item) if item.kind == Kind::App => {
-                let title = |w: &isize| {
-                    let mut buf = [0u16; 200];
-                    let n = unsafe { GetWindowTextW(hwnd(*w), &mut buf) } as usize;
-                    entry(&String::from_utf16_lossy(&buf[..n]), Do::Show(*w))
-                };
+                let title = |w: &isize| entry(&apps::title(*w), Do::Show(*w));
                 let open = item.windows.len();
                 let mut last = vec![entry(if open == 0 { "Open" } else { "New window" }, Do::Open)];
                 last.extend(found.private.map(|l| entry("New private window", Do::Private(l))));

@@ -8,6 +8,7 @@
 
 use crate::apps::{self, Id, hwnd};
 use crate::bar::Bar;
+use crate::calls::{self, Calls};
 use crate::center::Center;
 use crate::dock::*;
 use crate::edge::{self, Zone};
@@ -116,6 +117,8 @@ thread_local! {
     static REFRESH_DUE: Cell<bool> = const { Cell::new(false) };
     /// Explorer started again, and made a new taskbar.
     static NEW_TASKBAR: Cell<u32> = const { Cell::new(0) };
+    /// How Windows tells about a window that flashes, or has another title.
+    static SHELL: Cell<u32> = const { Cell::new(0) };
     static COVER_DUE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -150,7 +153,7 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
             | WM_BAR
             | WM_SOUND
             | WM_WINKEY
-    ) || msg != 0 && msg == NEW_TASKBAR.get();
+    ) || msg != 0 && (msg == NEW_TASKBAR.get() || msg == SHELL.get() && matches!(w.0 as u32, HSHELL_REDRAW | FLASH));
     if wanted {
         if msg == WM_MOUSEWHEEL && !pad {
             return LRESULT(0);
@@ -182,6 +185,9 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
         _ => unsafe { DefWindowProcW(window, msg, w, l) },
     }
 }
+
+/// The window flashes.
+const FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
 
 /// Marks the classes of the windows that take the mouse but never the keyboard.
 const PAD_EXTRA: i32 = 8;
@@ -552,6 +558,7 @@ struct App {
     tray: Vec<tray::Icon>,
     awake: bool,
     known: HashMap<isize, Id>,
+    calls: Calls,
     hooks: Vec<HWINEVENTHOOK>,
     front_hook: Option<(u32, HWINEVENTHOOK)>,
     /// A game has the screen for itself.
@@ -597,6 +604,10 @@ pub fn run(show_settings: bool) -> Result<()> {
         let view = here.view;
         VIEW.set(view.0 as isize);
         NEW_TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        SHELL.set(RegisterWindowMessageW(w!("SHELLHOOK")));
+        if !RegisterShellHookWindow(view).as_bool() {
+            log!("no news about windows that flash");
+        }
         edge::start(view, WM_EDGE);
         winkey::start(view, WM_WINKEY);
         let (jobs, done) = worker(view.0 as isize);
@@ -627,6 +638,7 @@ pub fn run(show_settings: bool) -> Result<()> {
             awake: false,
             shelf: Shelf { used: Used::load(), ..Default::default() },
             known: HashMap::new(),
+            calls: Calls::default(),
             hooks: Vec::new(),
             front_hook: None,
             game: false,
@@ -1244,10 +1256,23 @@ impl App {
                 }
             }
         });
+        self.heed();
         if self.settings.replace_taskbar {
             taskbar::keep_away();
         }
         self.check_cover();
+    }
+
+    /// Looks which windows want something.
+    fn heed(&mut self) {
+        let open: Vec<_> = self.here.dock.items.iter().flat_map(|i| &i.windows).map(|w| (*w, calls::number(&apps::title(*w)))).collect();
+        self.calls.look(&open, apps::owner(unsafe { GetForegroundWindow() }.0 as isize));
+        self.each(|a| {
+            if a.here.dock.heed(&a.calls) {
+                a.here.dirty = true;
+                log!("calling: {:?}", a.here.dock.items.iter().filter(|i| i.call.to > 0.0).map(|i| i.news).collect::<Vec<_>>());
+            }
+        });
     }
 
     /// Looks whether a dock is in the way of something.
@@ -1412,6 +1437,13 @@ impl App {
             taskbar::hide_again();
             self.refit = true;
             return;
+        }
+        if m.msg == SHELL.get() {
+            if m.w.0 as u32 == FLASH {
+                // A dialog calls for the window it belongs to.
+                self.calls.flash(apps::owner(m.l.0));
+            }
+            return self.heed();
         }
         match m.msg {
             WM_MOUSEMOVE => self.mouse_at(m.l),

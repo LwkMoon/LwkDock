@@ -10,6 +10,7 @@ A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native
 - Icons swell under the cursor, and hop while an app starts
 - Starts with the apps you pinned to the taskbar, and adds whatever else is open
 - Slides away as soon as a window covers it, like LwkNotch; push the cursor against the very bottom of the screen to call it back
+- Lights up in gold under an app that wants you, until you open it. If its window title starts with a number, like "(3) Chat", that is next to the name when you point at the icon.
 - Shows live previews of an app's windows when you rest on its icon
 - Lets you drag icons to reorder them, pull them off to remove them, and drop apps or folders in to add them
 - Has the Recycle Bin at its end: drop files on it, or right-click to empty it
@@ -116,6 +117,7 @@ Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open e
 - Other shortcuts such as Win+E stay as they are, and Ctrl+Esc still opens the Windows Start menu. In a game that fills the screen the Windows key does what it always did. To have it back everywhere, switch off "Windows key" in the settings.
 - For that key LwkDock has to see key presses. It only looks at the Windows key and what is pressed with it, and keeps nothing.
 - While a program that runs as administrator is in front, Windows does not show key presses to other apps, so there the key opens the Windows Start menu, and numbers go by the Windows taskbar.
+- The gold light comes on when an app flashes, like it would in the Windows taskbar, or when the number in its title goes up. Windows does not let other apps read the badges and progress bars of the taskbar, so those are not shown.
 - Files are found with the search index of Windows, in your own user folder. Folders that are left out of the index are not searched.
 - While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
 - Files that are only in the cloud show a plain icon, as a picture of them would download them. Folders in the network open in a window right away.

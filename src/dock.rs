@@ -3,6 +3,7 @@
 //! a picture.
 
 use crate::apps::{self, Id, Win};
+use crate::calls;
 use crate::gfx::*;
 use crate::motion::*;
 use crate::settings::{Pin, Settings, Size};
@@ -33,6 +34,9 @@ pub struct Item {
     /// How far it still is from its place, after it or a neighbour moved.
     shift: Spring,
     lift: Spring,
+    /// The app wants to be looked at, with this many news.
+    pub call: Spring,
+    pub news: u32,
 }
 
 /// An icon that is carried by the cursor.
@@ -68,6 +72,8 @@ impl Item {
             hop: None,
             shift: Spring::new(0.0, 22.0, 0.95),
             lift: Spring::new(0.0, 22.0, 0.95),
+            call: Spring::new(0.0, 16.0, 1.0),
+            news: 0,
         }
     }
 
@@ -76,6 +82,15 @@ impl Item {
             Kind::Moon => "Start",
             Kind::Bin => "Recycle Bin",
             _ => &self.pin.name,
+        }
+    }
+
+    /// The name, and how many news there are.
+    fn words(&self) -> String {
+        match self.news {
+            n if n == 0 || self.call.to == 0.0 => self.name().to_string(),
+            calls::MANY.. => format!("{}  (99+)", self.name()),
+            n => format!("{}  ({n})", self.name()),
         }
     }
 }
@@ -220,9 +235,23 @@ impl Dock {
         self.items[i].hop = Some(Hop { t: 0.0, windows: self.items[i].windows.len() });
     }
 
+    /// Shows which apps want something. Returns whether that is new.
+    pub fn heed(&mut self, calls: &calls::Calls) -> bool {
+        let mut new = false;
+        for i in &mut self.items {
+            let call = calls.of(&i.windows);
+            let to = call.is_some() as i32 as f32;
+            new |= i.call.to != to || call.is_some_and(|n| n != i.news);
+            i.call.to = to;
+            // The number stays while the dot goes away.
+            i.news = call.unwrap_or(i.news);
+        }
+        new
+    }
+
     pub fn moving(&self) -> bool {
         [&self.cursor, &self.hover, &self.slide, &self.tip, &self.numbers].iter().any(|s| s.moving())
-            || self.items.iter().any(|i| i.grow.moving() || i.hop.is_some() || i.shift.moving() || i.lift.moving())
+            || self.items.iter().any(|i| i.grow.moving() || i.hop.is_some() || i.shift.moving() || i.lift.moving() || i.call.moving())
     }
 
     pub fn step(&mut self, dt: f32) {
@@ -235,6 +264,7 @@ impl Dock {
             i.grow.step(dt, 0.002);
             i.shift.step(dt, 0.2);
             i.lift.step(dt, 0.2);
+            i.call.step(dt, 0.01);
             if let Some(h) = &mut i.hop {
                 let before = (h.t / HOP) as u32;
                 h.t += dt;
@@ -260,7 +290,7 @@ impl Dock {
         }
         match self.pointed().filter(|_| self.hover.to > 0.0 && !self.quiet) {
             Some(i) if !self.items[i].name().is_empty() => {
-                self.tip_text = self.items[i].name().to_string();
+                self.tip_text = self.items[i].words();
                 self.tip.to = 1.0;
             }
             _ => self.tip.to = 0.0,
@@ -429,8 +459,12 @@ impl Dock {
                 }
                 let opacity = shown * if self.pressed == Some(i) { 0.65 } else { 1.0 };
                 self.icon(c, item, r, opacity, theme, settings.tiles);
+                let (x, y) = (r.cx(), self.bar.bottom() - m.under * 0.5);
                 if !item.windows.is_empty() {
-                    c.dot(r.cx(), self.bar.bottom() - m.under * 0.5, (m.icon * 0.045).max(1.5 * s), fade(theme.dot, shown));
+                    c.dot(x, y, (m.icon * 0.045).max(1.5 * s), fade(theme.dot, shown * (1.0 - item.call.x.clamp(0.0, 1.0))));
+                }
+                if item.call.x > 0.01 {
+                    self.light(c, x, y - m.icon * 0.02, item);
                 }
             }
             let a = self.numbers.x.max(0.0);
@@ -477,6 +511,19 @@ impl Dock {
         } else {
             c.image(bitmap, r, opacity);
         }
+    }
+
+    /// The dot of an open app becomes a line that glows. Gold in every theme.
+    fn light(&self, c: &Canvas, x: f32, y: f32, item: &Item) {
+        let a = item.call.x.clamp(0.0, 1.0) * item.grow.x.clamp(0.0, 1.0);
+        let (w, h) = (self.icon * (0.10 + 0.30 * a), (self.icon * 0.08).max(2.0 * self.m.s));
+        let line = Rect::new(x - w / 2.0, y - h / 2.0, w, h);
+        for ring in 1..=12 {
+            // Fades out to the edge.
+            let r = line.grow(ring as f32 * self.icon * 0.0135);
+            c.fill(r, r.h / 2.0, fade(GOLD, 0.075 * a * (1.0 - ring as f32 / 13.0)));
+        }
+        c.fill(line, h / 2.0, fade(GOLD, a));
     }
 
     fn label(&self, c: &Canvas, theme: &Theme) {
@@ -548,6 +595,22 @@ mod tests {
         d.sync(&[pin("a"), pin("b")], &[win(1, "b"), win(2, "x"), win(3, "b")]);
         assert_eq!(names(&d), ["moon", "a", "b", "|", "x"]);
         assert_eq!(d.items[2].windows, [1, 3]);
+    }
+
+    #[test]
+    fn a_calling_app_gets_a_dot() {
+        let (mut d, mut c) = (dock(), calls::Calls::default());
+        d.sync(&[pin("a"), pin("b")], &[win(1, "b")]);
+        assert!(!d.heed(&c));
+        c.look(&[(1, 5)], 0);
+        assert!(d.heed(&c) && !d.heed(&c));
+        assert_eq!((d.items[1].call.to, d.items[2].call.to), (0.0, 1.0));
+        assert_eq!((d.items[1].words(), d.items[2].words()), ("a".into(), "b  (5)".into()));
+        c.look(&[(1, 6)], 0);
+        assert!(d.heed(&c));
+        c.look(&[(1, 6)], 1);
+        assert!(d.heed(&c));
+        assert_eq!((d.items[2].call.to, d.items[2].words()), (0.0, "b".into()));
     }
 
     #[test]
