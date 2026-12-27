@@ -6,7 +6,8 @@ use crate::files::{self, Item};
 use crate::find::{self, Entry, Hit, Used};
 use crate::gfx::*;
 use crate::motion::Spring;
-use crate::picture::{Backdrop, Image};
+use crate::picture::Backdrop;
+use crate::sheet::Sheet;
 use crate::theme::{Theme, fade};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -740,22 +741,11 @@ pub enum Act {
 }
 
 pub struct Launcher {
-    pub window: HWND,
+    pub sheet: Sheet,
     pub state: State,
-    surface: Surface,
-    scene: Scene,
-    s: f32,
-    at: POINT,
-    show: Spring,
-    pub closing: bool,
-    /// What was in front.
-    before: HWND,
-    dirty: bool,
     pressed: Option<(Option<Spot>, i32, i32)>,
     /// The first half of a character that comes in two.
     half: Option<u16>,
-    /// When it goes, unless the cursor comes back.
-    pub until: Option<Instant>,
 }
 
 /// Where the panel goes, on the screen.
@@ -789,104 +779,46 @@ impl Place {
 impl Launcher {
     pub fn new(gfx: &Gfx, (class, instance): (PCWSTR, HINSTANCE), place: &Place, behind: Result<Backdrop>, theme: &Theme) -> Result<Self> {
         let (r, height) = place.window();
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let scene = behind.and_then(|b| gfx.scene(&b.sharp, &b.soft)).or_else(|_| {
-            let t = theme.tint;
-            let plain = Image { width: 1, height: 1, pixels: [t[2], t[1], t[0], 1.0].map(|c| (c * 255.0) as u8).to_vec() };
-            gfx.scene(&plain, &plain)
-        })?;
-        unsafe {
-            let before = GetForegroundWindow();
-            let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
-            let window = CreateWindowExW(ex, class, w!("LwkDock launcher"), WS_POPUP, r.left, r.top, w, h, None, None, Some(instance), None)?;
-            let surface = match Surface::window(gfx, window, w as u32, h as u32) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = DestroyWindow(window);
-                    return Err(e);
-                }
-            };
-            let mut show = Spring::new(0.0, 24.0, 0.9);
-            show.to = 1.0;
-            Ok(Self {
-                window,
-                state: State::new(height, place.tail(r.left)),
-                surface,
-                scene,
-                s: place.s,
-                at: POINT { x: r.left, y: r.top },
-                show,
-                closing: false,
-                before,
-                dirty: true,
-                pressed: None,
-                half: None,
-                until: None,
-            })
-        }
+        let sheet = Sheet::new(gfx, (class, instance), w!("LwkDock launcher"), r, place.s, behind, theme)?;
+        Ok(Self { sheet, state: State::new(height, place.tail(r.left)), pressed: None, half: None })
     }
 
     /// The moon moved, as another app came into the dock.
     pub fn point_at(&mut self, place: &Place) {
-        let tail = place.tail(self.at.x);
+        let tail = place.tail(self.sheet.at.left);
         if (tail - self.state.tail).abs() > 0.2 {
             self.state.tail = tail;
-            self.dirty = true;
+            self.sheet.dirty = true;
         }
     }
 
     pub fn redraw(&mut self) {
-        self.dirty = true;
+        self.sheet.dirty = true;
     }
 
     pub fn busy(&self) -> bool {
-        self.dirty || self.show.moving() || self.state.scroll.moving()
-    }
-
-    /// It has faded out and can go.
-    pub fn gone(&self) -> bool {
-        self.closing && !self.show.moving()
-    }
-
-    /// Fades out. `back`: brings back what was in front before.
-    pub fn close(&mut self, back: bool) {
-        if std::mem::replace(&mut self.closing, true) {
-            return;
-        }
-        self.show.to = 0.0;
-        if back {
-            unsafe {
-                let _ = SetForegroundWindow(self.before);
-            }
-        }
+        self.sheet.busy() || self.state.scroll.moving()
     }
 
     pub fn draw(&mut self, gfx: &Gfx, theme: (&Theme, f32), shelf: &Shelf, dt: f32) -> Result<Vec<Missing>> {
-        let first = self.show.x == 0.0 && !self.closing;
-        self.show.step(dt, 0.004);
         let mut missing = Vec::new();
-        if self.dirty || self.state.scroll.moving() {
-            self.dirty = false;
+        let sheet = &mut self.sheet;
+        if sheet.dirty || self.state.scroll.moving() {
+            sheet.dirty = false;
             self.state.scroll.step(dt, 0.2);
-            missing = paint(gfx, &self.surface, self.s, &self.scene, theme, &self.state, shelf)?;
-            self.surface.present()?;
+            missing = paint(gfx, &sheet.surface, sheet.s, &sheet.scene, theme, &self.state, shelf)?;
+            sheet.surface.present()?;
         }
-        // Grows out of the tip that points at the moon.
-        let a = self.show.x;
-        let from = ((self.state.tail + MARGIN) * self.s, self.surface.height as f32);
-        self.surface.pose(gfx, 0.86 + 0.14 * a, from, a.clamp(0.0, 1.0))?;
-        if first {
-            unsafe {
-                let _ = ShowWindow(self.window, SW_SHOW);
-                let _ = SetForegroundWindow(self.window);
-            }
-        }
+        // Out of the tip that points at the moon.
+        let from = ((self.state.tail + MARGIN) * sheet.s, sheet.surface.height as f32);
+        sheet.grow(gfx, from, dt)?;
         Ok(missing)
     }
 
     /// From the screen to units in the panel.
     fn inside(&self, x: i32, y: i32) -> (f32, f32) {
-        ((x - self.at.x) as f32 / self.s - MARGIN, (y - self.at.y) as f32 / self.s - MARGIN)
+        let (at, s) = (self.sheet.at, self.sheet.s);
+        ((x - at.left) as f32 / s - MARGIN, (y - at.top) as f32 / s - MARGIN)
     }
 
     /// What is being carried, and whether it has left the panel.
@@ -898,12 +830,12 @@ impl Launcher {
     /// Puts down what the cursor carries.
     pub fn let_go(&mut self) {
         (self.state.drag, self.state.grip, self.pressed) = (None, None, None);
-        self.dirty = true;
+        self.sheet.dirty = true;
     }
 
     /// Changes to the other page. The first time there is no folder yet.
     fn turn(&mut self, page: Page) -> Act {
-        self.dirty = true;
+        self.sheet.dirty = true;
         self.state.turn_to(page);
         if page == Page::Files && !self.state.there { Act::Go(self.state.folder.clone()) } else { Act::Nothing }
     }
@@ -938,34 +870,34 @@ impl Launcher {
         match msg {
             WM_MOUSEMOVE if self.state.grip.is_some() => {
                 self.state.pull_bar(y);
-                self.dirty = true;
+                self.sheet.dirty = true;
             }
             WM_MOUSEMOVE => {
                 if self.state.hover != under {
                     self.state.hover = under;
-                    self.dirty = true;
+                    self.sheet.dirty = true;
                 }
                 if let Some((Some(spot), fx, fy)) = self.pressed
                     && self.state.drag.is_none()
-                    && ((px - fx).abs().max((py - fy).abs()) as f32) > 6.0 * self.s
+                    && ((px - fx).abs().max((py - fy).abs()) as f32) > 6.0 * self.sheet.s
                     && let Some(load) = self.state.load(spot)
                 {
                     self.state.drag = Some((load, x, y));
                 }
                 if let Some(d) = &mut self.state.drag {
                     (d.1, d.2) = (x, y);
-                    self.dirty = true;
+                    self.sheet.dirty = true;
                 }
             }
             WM_LBUTTONDOWN if under == Some(Spot::Bar) => {
                 self.state.take_bar(y);
-                self.dirty = true;
+                self.sheet.dirty = true;
             }
             WM_LBUTTONDOWN => self.pressed = Some((under, px, py)),
-            WM_LBUTTONUP if self.state.grip.take().is_some() => self.dirty = true,
+            WM_LBUTTONUP if self.state.grip.take().is_some() => self.sheet.dirty = true,
             WM_LBUTTONUP => {
                 let (pressed, drag) = (self.pressed.take(), self.state.drag.take());
-                self.dirty = true;
+                self.sheet.dirty = true;
                 if drag.is_some() {
                     return Act::Nothing;
                 }
@@ -988,7 +920,7 @@ impl Launcher {
                 }
             }
             WM_MOUSELEAVE => {
-                self.dirty |= self.state.hover.is_some();
+                self.sheet.dirty |= self.state.hover.is_some();
                 self.state.hover = None;
             }
             _ => {}
@@ -1005,7 +937,7 @@ impl Launcher {
 
     pub fn ask(&mut self, query: String, shelf: &Shelf) {
         self.state.ask(query, shelf);
-        self.dirty = true;
+        self.sheet.dirty = true;
     }
 
     pub fn key(&mut self, key: VIRTUAL_KEY, shelf: &Shelf) -> Act {
@@ -1035,7 +967,7 @@ impl Launcher {
             VK_END => self.state.scroll_to(f32::MAX),
             _ => return Act::Nothing,
         }
-        self.dirty = true;
+        self.sheet.dirty = true;
         Act::Nothing
     }
 
@@ -1065,14 +997,6 @@ impl Launcher {
         }
         if query != self.state.query {
             self.ask(query, shelf);
-        }
-    }
-}
-
-impl Drop for Launcher {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.window);
         }
     }
 }

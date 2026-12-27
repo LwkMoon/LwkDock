@@ -1,4 +1,4 @@
-//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | rest] [key=value ...]`
+//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | center | rest] [key=value ...]`
 //! draws the dock into a picture, without showing anything on the screen.
 
 use crate::app::{Screen, icon_size};
@@ -6,7 +6,7 @@ use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
 use crate::settings::{self, Settings, Size};
 use crate::status::{Network, Status};
-use crate::{apps, bar, files, find, launch, picture, prefs, theme};
+use crate::{apps, bar, center, files, find, launch, picture, prefs, system, theme, tray};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::core::Result;
@@ -45,7 +45,7 @@ pub fn take(args: &[String]) -> Result<()> {
             status: Status { network: Network::Wifi(70), battery: Some((82, false)) },
             volume: Some(0.5),
             clock: "Sun 27 Dec   21:04".into(),
-            tray: true,
+            open: false,
         };
         let strip = RECT { bottom: screen.all.top + (34.0 * screen.scale) as i32, ..screen.all };
         let back = picture::wallpaper(screen.all, strip);
@@ -53,6 +53,31 @@ pub fn take(args: &[String]) -> Result<()> {
         let scene = gfx.scene(&back.sharp, &back.soft)?;
         bar::sample(&gfx, &to, screen.scale, &shown, (&scene, picture::bright(&back.soft)), theme::get(&s.theme), s.glass)?;
         return picture::save_png(&to.read(&gfx)?, out);
+    }
+
+    if what == "center" {
+        let at = center::place(screen.all.right - 210, screen.all.top + (34.0 * screen.scale) as i32, screen.all, screen.scale);
+        let to = Surface::memory(&gfx, picture::wide(&at) as u32, picture::high(&at) as u32)?;
+        // Made up, except with `real=1`: then only for whoever builds this.
+        let real = args.iter().any(|a| a == "real=1");
+        let icons = if real { tray::read(true) } else { Vec::new() };
+        let mut tiles = center::tiles(&icons, |i| to.bitmap(i).ok());
+        for (name, from) in [("Paint", "mspaint"), ("Notepad", "notepad"), ("Character Map", "charmap"), ("Volume", "SndVol"), ("Calculator", "calc")] {
+            let image = picture::icon(&format!(r"C:\Windows\System32\{from}.exe"), (18.0 * screen.scale) as i32);
+            if !real && let Some(bitmap) = image.and_then(|i| to.bitmap(&i).ok()) {
+                tiles.push(center::Tile { name: name.into(), bitmap: Some(bitmap), wide: 18.0 * screen.scale });
+            }
+        }
+        let playing = Some(system::Playing { title: "Moonlight Sonata".into(), artist: "Beethoven".into(), on: true });
+        let system = system::State { wifi: Some(true), bluetooth: Some(false), brightness: Some(70), playing, dark: true };
+        let shown = center::Shown { system, volume: Some(0.45), battery: Some((82, false)), awake: false, tray: tiles };
+        let state = center::State::new(shown, 260.0);
+        let back = picture::wallpaper(screen.all, at);
+        let scene = gfx.scene(&back.sharp, &back.soft)?;
+        center::paint(&gfx, &to, screen.scale, &scene, (theme::get(&s.theme), s.glass), &state)?;
+        let mut all = back.sharp;
+        picture::over(&mut all, &to.read(&gfx)?, 0, 0);
+        return picture::save_png(&all, out);
     }
 
     if matches!(what, "launcher" | "search" | "files") {

@@ -12,8 +12,8 @@ use windows::core::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Spot {
     Moon,
-    /// The icons next to the clock of Windows.
-    Tray,
+    /// The arrow that opens the control centre.
+    Center,
     Network,
     Sound,
     Battery,
@@ -29,12 +29,13 @@ pub struct Shown {
     /// None without speakers.
     pub volume: Option<f32>,
     pub clock: String,
-    /// The taskbar is away, so its icons need another way in.
-    pub tray: bool,
+    /// The control centre is open.
+    pub open: bool,
 }
 
 // Symbols of Segoe MDL2 Assets, which is in Windows 10 and 11.
 const UP: &str = "\u{E70E}";
+const DOWN: &str = "\u{E70D}";
 const CABLE: &str = "\u{E839}";
 const OFFLINE: &str = "\u{EB55}";
 const MUTE: &str = "\u{E74F}";
@@ -48,7 +49,7 @@ fn wifi(signal: u32) -> &'static str {
     }
 }
 
-fn speaker(level: f32) -> &'static str {
+pub fn speaker(level: f32) -> &'static str {
     match (level * 100.0).round() as u32 {
         0 => MUTE,
         1..=33 => "\u{E993}",
@@ -85,9 +86,7 @@ fn lay_out(shown: &Shown, width: f32, height: f32, s: f32, text: impl Fn(&str, f
         add(Spot::Sound, 30.0 * s);
     }
     add(Spot::Network, 30.0 * s);
-    if shown.tray {
-        add(Spot::Tray, 26.0 * s);
-    }
+    add(Spot::Center, 26.0 * s);
     list
 }
 
@@ -187,6 +186,12 @@ impl Bar {
         self.spots.iter().find(|s| s.1.has(x, y)).map(|s| s.0)
     }
 
+    /// The middle of the arrow, and the lower edge of the bar.
+    pub fn arrow(&self) -> Option<(i32, i32)> {
+        let at = self.spots.iter().find(|s| s.0 == Spot::Center)?.1;
+        Some((self.at.left + at.cx() as i32, self.at.bottom))
+    }
+
     pub fn point(&mut self, at: Option<(i32, i32)>) {
         let hover = at.and_then(|(x, y)| self.under(x, y));
         self.dirty |= hover != self.hover;
@@ -197,7 +202,11 @@ impl Bar {
         self.dirty = false;
         let Some(surface) = &self.surface else { return Ok(()) };
         let (w, h) = (surface.width as f32, surface.height as f32);
+        let before = self.arrow();
         self.spots = lay_out(&self.shown, w, h, self.s, |t, size, bold| gfx.text_width(t, size, bold));
+        if self.arrow() != before {
+            log!("arrow at {:?}", self.arrow());
+        }
         paint(gfx, surface, self.s, &self.shown, &self.spots, self.hover, scene, bright, theme, glass)?;
         surface.present()?;
         self.show(self.wanted);
@@ -268,7 +277,7 @@ fn paint(
             let symbol = |t: &str, r: Rect| c.symbol(t, r, 14.0 * s, ink);
             match spot {
                 Spot::Moon => c.moon(r.cx(), r.cy(), 7.0 * s, if theme.dark { CREAM } else { AMBER }, GOLD),
-                Spot::Tray => c.symbol(UP, *r, 10.0 * s, ink),
+                Spot::Center => c.symbol(if shown.open { UP } else { DOWN }, *r, 10.0 * s, ink),
                 Spot::Network => match shown.status.network {
                     Network::Off => symbol(OFFLINE, *r),
                     Network::Cable => symbol(CABLE, *r),
@@ -310,7 +319,6 @@ mod tests {
             status: Status { network: Network::Cable, battery: Some((100, true)) },
             volume: Some(0.5),
             clock: "Wed 30 Sept   10:04 pm".into(),
-            tray: true,
             ..Default::default()
         };
         let spots = lay_out(&shown, 1366.0, 34.0, 1.0, |t, size, _| t.len() as f32 * size * 0.6);

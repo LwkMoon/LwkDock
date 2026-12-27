@@ -136,6 +136,22 @@ impl Sound {
         }
     }
 
+    /// To a level from 0 to 1.
+    pub fn set(&self, level: f32) {
+        unsafe {
+            let _ = self.volume.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+            let _ = self.volume.SetMute(level <= 0.0, std::ptr::null());
+        }
+    }
+
+    /// Mutes the speakers, or no longer.
+    pub fn mute(&self) {
+        unsafe {
+            let muted = self.volume.GetMute().is_ok_and(|m| m.as_bool());
+            let _ = self.volume.SetMute(!muted, std::ptr::null());
+        }
+    }
+
     pub fn change(&self, by: f32) {
         unsafe {
             let now = self.volume.GetMasterVolumeLevelScalar().unwrap_or(0.0);

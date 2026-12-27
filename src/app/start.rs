@@ -15,8 +15,8 @@ const OLD: Duration = Duration::from_secs(60);
 impl App {
     /// The click on the moon.
     pub(super) fn toggle_launcher(&mut self) {
-        if let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) {
-            l.close(true);
+        if let Some(l) = self.here.launch.as_mut().filter(|l| !l.sheet.closing) {
+            l.sheet.close(true);
             return self.launcher_left();
         }
         self.close_peek();
@@ -128,7 +128,7 @@ impl App {
         let (place, theme) = (self.launcher_place(), self.theme());
         let Some(l) = &mut self.here.launch else { return Ok(()) };
         l.point_at(&place);
-        if l.gone() {
+        if l.sheet.gone() {
             self.here.launch = None;
             self.here.dock.quiet = false;
             self.here.dirty = true;
@@ -148,7 +148,7 @@ impl App {
         unsafe {
             let _ = GetCursorPos(&mut p);
             if let Some(l) = &self.here.launch {
-                let _ = GetWindowRect(l.window, &mut r);
+                let _ = GetWindowRect(l.sheet.window, &mut r);
             }
             PtInRect(&r, p).as_bool() || PtInRect(&self.here.pad_at, p).as_bool()
         }
@@ -156,28 +156,28 @@ impl App {
 
     /// The cursor left. The launcher goes too if it does not come back.
     pub(super) fn launcher_waits(&mut self, time: Duration) {
-        if let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) {
-            l.until = Some(Instant::now() + time);
+        if let Some(l) = self.here.launch.as_mut().filter(|l| !l.sheet.closing) {
+            l.sheet.until = Some(Instant::now() + time);
             self.timer(OUTSIDE, time.as_millis() as u32 + 10);
         }
     }
 
     pub(super) fn launcher_stays(&mut self) {
         if let Some(l) = &mut self.here.launch {
-            l.until = None;
+            l.sheet.until = None;
         }
     }
 
     pub(super) fn launcher_timer(&mut self) {
         let there = self.at_launcher();
-        let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) else { return };
-        let Some(until) = l.until else { return };
+        let Some(l) = self.here.launch.as_mut().filter(|l| !l.sheet.closing) else { return };
+        let Some(until) = l.sheet.until else { return };
         if there {
-            l.until = None;
+            l.sheet.until = None;
         } else if let Some(left) = until.checked_duration_since(Instant::now()) {
             self.launcher_waits(left);
         } else {
-            l.close(true);
+            l.sheet.close(true);
             self.launcher_left();
         }
     }
@@ -189,8 +189,8 @@ impl App {
     }
 
     pub(super) fn handle_launcher(&mut self, m: Msg) {
-        let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) else { return };
-        let window = l.window;
+        let Some(l) = self.here.launch.as_mut().filter(|l| !l.sheet.closing) else { return };
+        let window = l.sheet.window;
         match m.msg {
             WM_MOUSELEAVE => self.launcher_waits(PATIENCE),
             // Whoever types needs no cursor.
@@ -202,7 +202,7 @@ impl App {
         let act = match m.msg {
             // Something else came to the front.
             WM_ACTIVATE if m.w.0 & 0xffff == 0 => {
-                l.close(false);
+                l.sheet.close(false);
                 return self.launcher_left();
             }
             WM_CLOSE => Act::Close,
@@ -250,7 +250,7 @@ impl App {
     }
 
     fn launcher_act(&mut self, act: Act) {
-        let Some(window) = self.here.launch.as_ref().map(|l| l.window) else { return };
+        let Some(window) = self.here.launch.as_ref().map(|l| l.sheet.window) else { return };
         let mut back = false;
         match act {
             Act::Nothing => return,
@@ -278,7 +278,7 @@ impl App {
             }
         }
         if let Some(l) = &mut self.here.launch {
-            l.close(back);
+            l.sheet.close(back);
         }
         self.launcher_left();
     }
@@ -340,9 +340,9 @@ impl App {
     fn carry_out(&mut self, f: &files::Item) {
         if let Some(l) = &mut self.here.launch {
             l.let_go();
-            l.close(true);
+            l.sheet.close(true);
             unsafe {
-                let _ = ShowWindow(l.window, SW_HIDE);
+                let _ = ShowWindow(l.sheet.window, SW_HIDE);
                 let _ = ReleaseCapture();
             }
         }

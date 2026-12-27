@@ -112,7 +112,7 @@ pub fn bring_back() {
     }
 }
 
-/// Shows it for a moment, to get at the icons next to the clock. It goes away
+/// Shows it for a moment, for whatever is only there. It goes away
 /// again with `keep_away`, once something else is in front.
 pub fn lend() {
     show(true);

@@ -108,12 +108,15 @@ impl App {
             status: self.status.clone(),
             volume: self.sound.as_ref().map(Sound::level),
             clock: status::clock(),
-            tray: self.settings.replace_taskbar,
+            open: false,
         };
+        let (volume, battery) = (shown.volume, shown.status.battery);
         self.each(|a| {
+            let open = a.here.center.as_ref().is_some_and(|c| !c.sheet.closing);
             if let Some(b) = &mut a.here.bar {
-                b.set(shown.clone());
+                b.set(Shown { open, ..shown.clone() });
             }
+            a.center_hears(volume, battery);
         });
     }
 
@@ -136,9 +139,9 @@ impl App {
             }
             WM_LBUTTONUP => match b.under(at.0, at.1) {
                 Some(Spot::Moon) => self.moon_menu(window),
-                Some(Spot::Tray) => taskbar::lend(),
+                // Its slider is in there.
+                Some(Spot::Center | Spot::Sound) => self.toggle_center(),
                 Some(Spot::Network) => apps::open("ms-settings:network"),
-                Some(Spot::Sound) => apps::open("ms-settings:sound"),
                 Some(Spot::Battery) => apps::open("ms-settings:batterysaver"),
                 Some(Spot::Clock) => apps::open("ms-settings:dateandtime"),
                 None => {}

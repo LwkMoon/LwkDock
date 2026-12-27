@@ -39,6 +39,19 @@ Click the moon and a panel of glass grows out of the dock, in place of the Windo
 
 Folders open in whatever Windows opens them with, so LwkExplorer works if it is the default.
 
+## The control centre
+
+Click the small arrow in the menu bar, next to the network. It needs the menu bar to be switched on.
+
+![The control centre](docs/control-centre.png)
+
+- Wi-Fi and Bluetooth: the round button switches it, the words next to it open its page in the Windows settings.
+- What is playing, with back, pause and next
+- Dark mode, keep awake (no sleep while it is on), night light and a screenshot of a part of the screen
+- Thick sliders for brightness and sound. Scroll over them, or click the speaker to mute it.
+- The icons that Windows hides next to its clock, right in the panel. Left, right and double clicks go to the app, as always.
+- It goes away by itself a second after the cursor left it.
+
 ## Themes
 
 | Theme | Look |
@@ -65,6 +78,7 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | Click the moon | The launcher |
 | Right-click the moon | The Windows Start menu, settings, quit, and the taskbar for a moment if it is put away |
 | Click the moon in the menu bar | The launcher, Task Manager, settings, lock, sleep, restart, shut down |
+| Click the arrow or the volume in the menu bar | The control centre |
 | Scroll over the volume | Louder or quieter |
 
 Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open each app from the launcher in `launcher.json` next to it.
@@ -74,7 +88,9 @@ Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open e
 - Files are found with the search index of Windows, in your own user folder. Folders that are left out of the index are not searched.
 - While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
 - Live glass needs Windows 10 version 2004 or newer. Before that, it is the photo too.
-- With the taskbar put away, the icons next to the clock are behind the small arrow in the menu bar.
+- The control centre shows the hidden icons next to the clock. With the taskbar put away, it shows the others too, apart from those that are in the menu bar anyway.
+- There is no official way to those icons. It works in Windows 10. Newer versions of Windows 11 keep them where other apps cannot get at them, and then that part is left out.
+- Night light opens its page in the settings, as Windows lets no other app switch it. Brightness only works for a built-in screen.
 - `lwkdock --quit` closes a running dock.
 
 ## Build it
@@ -91,7 +107,7 @@ cargo build --release
 lwkdock --shot out.png gold-moon 0.5
 ```
 
-The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, `bar` the menu bar, and `launcher`, `search` and `files` the launcher.
+The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, `bar` the menu bar, `center` the control centre, and `launcher`, `search` and `files` the launcher.
 
 ## License
 

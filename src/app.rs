@@ -8,6 +8,7 @@
 
 use crate::apps::{self, Id, hwnd};
 use crate::bar::Bar;
+use crate::center::Center;
 use crate::dock::*;
 use crate::edge::{self, Zone};
 use crate::files;
@@ -21,12 +22,13 @@ use crate::prefs::{Action, Prefs};
 use crate::settings::{self, Hide, Settings};
 use crate::status::{Sound, Status};
 use crate::theme::{self, Theme};
-use crate::{status, taskbar};
+use crate::{status, system, taskbar, tray};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+mod center;
 mod start;
 mod top;
 use windows::Win32::Foundation::*;
@@ -47,6 +49,7 @@ const PREFS_CLASS: PCWSTR = w!("LwkDock.Settings");
 const PEEK_CLASS: PCWSTR = w!("LwkDock.Peek");
 const BAR_CLASS: PCWSTR = w!("LwkDock.Bar");
 const LAUNCH_CLASS: PCWSTR = w!("LwkDock.Launcher");
+const CENTER_CLASS: PCWSTR = w!("LwkDock.Center");
 
 pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
@@ -73,6 +76,8 @@ const TICK: usize = 8;
 const AWAY: usize = 9;
 const APPS: usize = 10;
 const OUTSIDE: usize = 11;
+const BESIDE: usize = 12;
+const NEWS: usize = 13;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -263,6 +268,8 @@ enum Done {
     /// Files for a query.
     Found(String, Vec<files::Item>),
     Tile(String, i32, Option<Image>),
+    System(system::State),
+    Tray(Vec<tray::Icon>),
 }
 
 /// Icons and wallpapers take a while, so another thread loads them.
@@ -391,6 +398,7 @@ struct Panel {
     /// The wallpaper behind the menu bar, and whether it is a light one.
     bar_wall: Option<(Scene, bool)>,
     launch: Option<Launcher>,
+    center: Option<Center>,
 }
 
 impl Panel {
@@ -433,27 +441,31 @@ impl Panel {
             bar: None,
             bar_wall: None,
             launch: None,
+            center: None,
         })
     }
 
     fn owns(&self, window: HWND) -> bool {
         let peek = self.peek.as_ref().map(|p| p.window);
-        let launch = self.launch.as_ref().map(|l| l.window);
-        [Some(self.view), Some(self.pad), peek, launch, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
+        let launch = self.launch.as_ref().map(|l| l.sheet.window);
+        let center = self.center.as_ref().map(|c| c.sheet.window);
+        [Some(self.view), Some(self.pad), peek, launch, center, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
     }
 
     /// Something has to be drawn, and can be.
     fn busy(&self) -> bool {
         self.wall.is_some() && (self.dirty || self.dock.moving())
             || self.peek.as_ref().is_some_and(Peek::busy)
-            || self.launch.as_ref().is_some_and(|l| l.busy() || l.gone())
+            || self.launch.as_ref().is_some_and(|l| l.busy() || l.sheet.gone())
+            || self.center.as_ref().is_some_and(|c| c.sheet.busy() || c.sheet.gone())
             || self.bar_wall.is_some() && self.bar.as_ref().is_some_and(|b| b.dirty)
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        (self.peek, self.launch, self.live, self.bar, self.surface) = (None, None, None, None, None);
+        (self.peek, self.launch, self.center) = (None, None, None);
+        (self.live, self.bar, self.surface) = (None, None, None);
         unsafe {
             let _ = DestroyWindow(self.pad);
             let _ = DestroyWindow(self.view);
@@ -482,6 +494,12 @@ struct App {
     queries: Sender<String>,
     found: Receiver<Done>,
     shelf: Shelf,
+    /// For the control centre.
+    orders: Sender<system::Order>,
+    told: Receiver<Done>,
+    system: system::State,
+    tray: Vec<tray::Icon>,
+    awake: bool,
     known: HashMap<isize, Id>,
     hooks: Vec<HWINEVENTHOOK>,
     front_hook: Option<(u32, HWINEVENTHOOK)>,
@@ -505,7 +523,7 @@ pub fn run(show_settings: bool) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default();
-        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA)] {
+        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA), (CENTER_CLASS, PAD_EXTRA)] {
             let c = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
                 hInstance: instance,
@@ -533,6 +551,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         let (slow_jobs, slow_done) = worker(view.0 as isize);
         let (folder_jobs, folder_done) = worker(view.0 as isize);
         let (queries, found) = finder(view.0 as isize);
+        let (orders, told) = center::helper(view.0 as isize);
         let mut app = App {
             instance,
             gfx: Gfx::new()?,
@@ -549,6 +568,11 @@ pub fn run(show_settings: bool) -> Result<()> {
             folder_done,
             queries,
             found,
+            orders,
+            told,
+            system: system::State::default(),
+            tray: Vec::new(),
+            awake: false,
             shelf: Shelf { used: Used::load(), ..Default::default() },
             known: HashMap::new(),
             hooks: Vec::new(),
@@ -690,7 +714,7 @@ impl App {
         if let (Some(b), Some((wall, bright))) = (self.here.bar.as_mut().filter(|b| b.dirty), &self.here.bar_wall) {
             drawn = drawn.and(b.draw(&self.gfx, wall, *bright, theme, self.settings.glass));
         }
-        if let Err(e) = drawn.and_then(|_| self.draw_launcher()) {
+        if let Err(e) = drawn.and_then(|_| self.draw_launcher()).and_then(|_| self.draw_center()) {
             self.lost(e);
         }
     }
@@ -816,7 +840,7 @@ impl App {
         self.each(|a| {
             let p = &mut a.here;
             (p.surface, p.peek, p.live, p.wall, p.photo, p.bar_wall) = (None, None, None, None, None, None);
-            p.launch = None;
+            (p.launch, p.center) = (None, None);
             p.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
             if let Some(b) = &mut p.bar {
                 b.forget_surface();
@@ -870,7 +894,7 @@ impl App {
     /// Decides whether the dock is out or away.
     fn show_or_hide(&mut self) {
         // The launcher hangs on it.
-        let held = self.here.launch.as_ref().is_some_and(|l| !l.closing);
+        let held = self.here.launch.as_ref().is_some_and(|l| !l.sheet.closing);
         let away = self.game
             || !held && match self.settings.hide {
                 Hide::Never => self.here.full && !self.here.called,
@@ -1385,8 +1409,11 @@ impl App {
         if self.here.bar.as_ref().is_some_and(|b| b.window == window) {
             return self.handle_bar(m);
         }
-        if self.here.launch.as_ref().is_some_and(|l| l.window == window) {
+        if self.here.launch.as_ref().is_some_and(|l| l.sheet.window == window) {
             return self.handle_launcher(m);
+        }
+        if self.here.center.as_ref().is_some_and(|c| c.sheet.window == window) {
+            return self.handle_center(m);
         }
         let mouse = (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.msg) || matches!(m.msg, WM_MOUSELEAVE | WM_CAPTURECHANGED);
         if mouse && window != self.here.pad {
@@ -1467,7 +1494,12 @@ impl App {
                     WALLPAPER => self.each(Self::ask_wallpaper),
                     TICK => self.tick(),
                     AWAY => self.apply_taskbar(),
-                    APPS => self.read_apps(),
+                    APPS => {
+                        self.read_apps();
+                        self.look();
+                    }
+                    BESIDE => self.center_timer(),
+                    NEWS => self.center_news(),
                     OUTSIDE => self.launcher_timer(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
@@ -1523,7 +1555,7 @@ impl App {
     /// Takes what the worker has ready.
     fn collect(&mut self) {
         let next = |a: &Self| {
-            let more = || a.folder_done.try_recv().or_else(|_| a.found.try_recv());
+            let more = || a.folder_done.try_recv().or_else(|_| a.found.try_recv()).or_else(|_| a.told.try_recv());
             a.done.try_recv().or_else(|_| a.slow_done.try_recv()).or_else(|_| more())
         };
         while let Ok(done) = next(self) {
@@ -1556,6 +1588,14 @@ impl App {
                 }
                 Done::Apps(list, places) => {
                     self.take_apps(list, places);
+                    continue;
+                }
+                Done::System(s) => {
+                    self.take_system(s);
+                    continue;
+                }
+                Done::Tray(icons) => {
+                    self.take_tray(icons);
                     continue;
                 }
                 Done::Tile(id, size, image) => {

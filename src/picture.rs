@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
 /// Blue, green, red, alpha; colours are premultiplied.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
