@@ -103,14 +103,15 @@ fn set_value(c: Control, s: &mut Settings, v: f32) {
 }
 
 impl Prefs {
-    pub fn new(class: PCWSTR, instance: HINSTANCE, s: f32, screen: RECT) -> Result<Self> {
+    pub fn new(class: PCWSTR, instance: HINSTANCE, s: f32, screen: RECT, dock: i32) -> Result<Self> {
         unsafe {
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: (WIDTH * s) as i32, bottom: (HEIGHT * s) as i32 };
             windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_NOREDIRECTIONBITMAP, (s * 96.0) as u32)?;
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let x = (screen.left + screen.right - w) / 2;
-            let y = ((screen.top + screen.bottom - h) / 2).max(screen.top);
+            // Above the dock, if there is room.
+            let y = ((screen.top + screen.bottom - h) / 2).min(screen.bottom - dock - h).max(screen.top);
             let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW;
             let window = CreateWindowExW(ex, class, w!("LwkDock settings"), style, x, y, w, h, None, None, Some(instance), None)?;
             let state = State { autostart: autostart::is_enabled(), ..Default::default() };

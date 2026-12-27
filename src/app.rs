@@ -694,7 +694,8 @@ impl App {
 
     fn open_settings(&mut self) {
         if self.prefs.is_none() {
-            match Prefs::new(PREFS_CLASS, self.instance, self.screen.scale, self.screen.work) {
+            let dock = (self.dock.m.bar + self.dock.m.margin).ceil() as i32;
+            match Prefs::new(PREFS_CLASS, self.instance, self.screen.scale, self.screen.work, dock) {
                 Ok(p) => self.prefs = Some(p),
                 Err(e) => log!("settings: {e}"),
             }
