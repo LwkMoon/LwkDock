@@ -50,6 +50,9 @@ const MOST_APPS: usize = 5;
 pub const PATIENCE: Duration = Duration::from_millis(1000);
 /// The same when it opens and the cursor still has to come to it.
 pub const FIRST_PATIENCE: Duration = Duration::from_millis(3000);
+/// ...and longer still after the Windows key, as the hands may not be on the
+/// mouse at all.
+pub const KEY_PATIENCE: Duration = Duration::from_secs(10);
 
 /// What the buttons do, their symbols and names.
 #[derive(Clone, Copy, Debug, PartialEq)]

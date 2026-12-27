@@ -22,7 +22,7 @@ use crate::prefs::{Action, Prefs};
 use crate::settings::{self, Hide, Settings};
 use crate::status::{Sound, Status};
 use crate::theme::{self, Theme};
-use crate::{status, system, taskbar, tray};
+use crate::{status, system, taskbar, tray, winkey};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -63,6 +63,8 @@ const WM_BIN: u32 = WM_APP + 5;
 const WM_BAR: u32 = WM_APP + 6;
 /// The volume changed.
 const WM_SOUND: u32 = WM_APP + 7;
+/// The Windows key was tapped.
+const WM_WINKEY: u32 = WM_APP + 8;
 
 // Timers.
 const REFRESH: usize = 1;
@@ -135,6 +137,7 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
             | WM_POWERBROADCAST
             | WM_BAR
             | WM_SOUND
+            | WM_WINKEY
     ) || msg != 0 && msg == NEW_TASKBAR.get();
     if wanted {
         if msg == WM_MOUSEWHEEL && !pad {
@@ -150,7 +153,7 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
         }
         INBOX.with_borrow_mut(|q| q.push(Msg { window: window.0 as isize, msg, w, l }));
     }
-    if matches!(msg, WM_SETTINGS | WM_QUIT_DOCK) {
+    if matches!(msg, WM_SETTINGS | WM_QUIT_DOCK | WM_WINKEY) {
         // The loop in `run` waits for as long as a menu is open.
         unsafe {
             let _ = EndMenu();
@@ -547,6 +550,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         VIEW.set(view.0 as isize);
         NEW_TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         edge::start(view, WM_EDGE);
+        winkey::start(view, WM_WINKEY);
         let (jobs, done) = worker(view.0 as isize);
         let (slow_jobs, slow_done) = worker(view.0 as isize);
         let (folder_jobs, folder_done) = worker(view.0 as isize);
@@ -1195,6 +1199,7 @@ impl App {
     /// Looks whether a dock is in the way of something.
     fn check_cover(&mut self) {
         self.game = apps::game();
+        winkey::watch(self.settings.windows_key && !self.game);
         self.each(|a| {
             let (strip, m, bar) = (a.strip(), a.here.dock.m, a.here.dock.bar);
             // Where it lies when it is out, even if it is away now.
@@ -1337,7 +1342,7 @@ impl App {
         match (chosen, i) {
             (SETTINGS, _) => self.open_settings(),
             (TASKBAR, _) => taskbar::lend(),
-            (WINDOWS, _) => press_windows_key(),
+            (WINDOWS, _) => winkey::windows_menu(),
             (QUIT, _) => self.quit = true,
             (OPEN, _) if bin => apps::open(apps::BIN),
             (EMPTY, _) => apps::empty_bin(),
@@ -1513,6 +1518,7 @@ impl App {
             WM_BIN if self.settings.bin => {
                 let _ = self.jobs.send(Job::Bin);
             }
+            WM_WINKEY => self.key_launcher(),
             WM_SETTINGS => self.open_settings(),
             WM_QUIT_DOCK => self.quit = true,
             WM_SETTINGCHANGE if window.0 as isize == VIEW.get() => {
@@ -1627,12 +1633,4 @@ fn animations_off() -> bool {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default());
     }
     !on.as_bool()
-}
-
-fn press_windows_key() {
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: flags, ..Default::default() } },
-    };
-    unsafe { SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
 }

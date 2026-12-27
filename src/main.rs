@@ -28,6 +28,7 @@ mod system;
 mod taskbar;
 mod theme;
 mod tray;
+mod winkey;
 mod winrt;
 
 use windows::Win32::Foundation::*;

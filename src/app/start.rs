@@ -2,7 +2,7 @@
 
 use super::top::popup;
 use super::*;
-use crate::launch::{Act, FIRST_PATIENCE, ICON, Launcher, Leave, Load, Missing, PATIENCE, Place, Shelf};
+use crate::launch::{Act, FIRST_PATIENCE, ICON, KEY_PATIENCE, Launcher, Leave, Load, Missing, PATIENCE, Place, Shelf};
 use crate::{clipboard, files, find};
 
 // In the `windows` crate these need another feature.
@@ -43,6 +43,31 @@ impl App {
         self.close_peek();
         self.check_cover();
         self.launcher_waits(FIRST_PATIENCE);
+    }
+
+    /// The Windows key was tapped. Opens it on the screen with the cursor.
+    pub(super) fn key_launcher(&mut self) {
+        let open = |p: &Panel| p.launch.as_ref().is_some_and(|l| !l.sheet.closing);
+        if self.any(open) {
+            return self.each(|a| {
+                if open(&a.here) {
+                    a.toggle_launcher();
+                }
+            });
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        let there = self.others.iter().position(|o| unsafe { PtInRect(&o.screen.all, p).as_bool() });
+        if let Some(i) = there {
+            std::mem::swap(&mut self.here, &mut self.others[i]);
+        }
+        self.toggle_launcher();
+        self.launcher_waits(KEY_PATIENCE);
+        if let Some(i) = there {
+            std::mem::swap(&mut self.here, &mut self.others[i]);
+        }
     }
 
     fn launcher_place(&self) -> Place {

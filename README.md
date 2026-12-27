@@ -25,7 +25,7 @@ Two things are off until you want them:
 
 ## The launcher
 
-Click the moon and a panel of glass grows out of the dock, in place of the Windows Start menu.
+Click the moon or tap the Windows key, and a panel of glass grows out of the dock, in place of the Windows Start menu.
 
 ![The launcher](docs/launcher.png) ![Its page with files](docs/launcher-files.png)
 
@@ -33,7 +33,7 @@ Click the moon and a panel of glass grows out of the dock, in place of the Windo
 - The apps you open most are at the top, then all of them from A to Z. Uninstallers, manuals and links only show up when you search for them.
 - The Files page shows what you opened lately, and the folders you use most. Look through them right there, or drag a file out to another window: that makes a copy, so nothing ever leaves its place by accident.
 - Drag an app down to the dock to keep it there, or right-click it.
-- It goes away by itself a second after the cursor left it. While you type it stays.
+- It goes away by itself a second after the cursor left it, or after ten seconds if you opened it with the Windows key and touch nothing. While you type it stays.
 - Lock, sleep, restart and shut down are in the lower right corner. The last two ask first.
 - The arrow keys, Page Up and Page Down work too, and Tab changes the page. Escape clears the search, then closes the launcher.
 
@@ -75,7 +75,7 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | Drag an app | Moves it. Pull it up and off the dock to remove it, or drag an open app over the line to keep it. |
 | Drop a file | Apps, shortcuts and folders are added. On the Recycle Bin, files are thrown away. |
 | Right-click an app | Its windows, new window, keep in or remove from the dock, close |
-| Click the moon | The launcher |
+| Click the moon, or tap the Windows key | The launcher. Another tap closes it. |
 | Right-click the moon | The Windows Start menu, settings, quit, and the taskbar for a moment if it is put away |
 | Click the moon in the menu bar | The launcher, Task Manager, settings, lock, sleep, restart, shut down |
 | Click the arrow or the volume in the menu bar | The control centre |
@@ -85,6 +85,9 @@ Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open e
 
 ## Good to know
 
+- Shortcuts such as Win+E stay as they are, and Ctrl+Esc still opens the Windows Start menu. In a game that fills the screen the Windows key does what it always did. To have it back everywhere, switch off "Windows key" in the settings.
+- For that key LwkDock has to see key presses. It only looks whether the Windows key was pressed alone, and keeps nothing.
+- While a program that runs as administrator is in front, Windows does not show key presses to other apps, so there the key opens the Windows Start menu.
 - Files are found with the search index of Windows, in your own user folder. Folders that are left out of the index are not searched.
 - While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
 - Live glass needs Windows 10 version 2004 or newer. Before that, it is the photo too.

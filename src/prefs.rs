@@ -28,6 +28,7 @@ pub enum Control {
     Live,
     Bin,
     Everywhere,
+    WindowsKey,
     MenuBar,
     Taskbar,
     Autostart,
@@ -49,7 +50,7 @@ const LOOK: [Control; 12] = [
     Tiles,
     Quit,
 ];
-const DOCK: [Control; 13] = [
+const DOCK: [Control; 14] = [
     Page(0),
     Page(1),
     When(Hide::Smart),
@@ -59,6 +60,7 @@ const DOCK: [Control; 13] = [
     Live,
     Bin,
     Everywhere,
+    WindowsKey,
     MenuBar,
     Taskbar,
     Autostart,
@@ -71,7 +73,7 @@ fn all(page: usize) -> &'static [Control] {
 
 /// The rows with a switch: where the card is, and what is in it.
 const LOOK_SWITCHES: (f32, &[Control]) = (388.0, &[Labels, Tiles]);
-const DOCK_SWITCHES: (f32, &[Control]) = (THEMES_TOP + ROW, &[Previews, Live, Bin, Everywhere, MenuBar, Taskbar, Autostart]);
+const DOCK_SWITCHES: (f32, &[Control]) = (THEMES_TOP + ROW, &[Previews, Live, Bin, Everywhere, WindowsKey, MenuBar, Taskbar, Autostart]);
 
 const LEFT: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * LEFT;
@@ -285,6 +287,7 @@ impl Prefs {
             Live => settings.live = !settings.live,
             Bin => settings.bin = !settings.bin,
             Everywhere => settings.everywhere = !settings.everywhere,
+            WindowsKey => settings.windows_key = !settings.windows_key,
             MenuBar => settings.menu_bar = !settings.menu_bar,
             Taskbar => settings.replace_taskbar = !settings.replace_taskbar,
             Autostart => {
@@ -345,6 +348,7 @@ fn title(c: Control) -> (&'static str, &'static str) {
         Live => ("Live glass", "Shows what moves behind the dock"),
         Bin => ("Recycle Bin", "At the end of the dock"),
         Everywhere => ("On every screen", "Not only on the main one"),
+        WindowsKey => ("Windows key", "Opens the launcher"),
         MenuBar => ("Menu bar", "At the top: app, network and time"),
         Taskbar => ("Replace the taskbar", "It comes back when LwkDock quits"),
         Autostart => ("Start with Windows", ""),
@@ -452,6 +456,7 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
                 Live => settings.live,
                 Bin => settings.bin,
                 Everywhere => settings.everywhere,
+                WindowsKey => settings.windows_key,
                 MenuBar => settings.menu_bar,
                 Taskbar => settings.replace_taskbar,
                 _ => state.autostart,

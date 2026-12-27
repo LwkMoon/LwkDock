@@ -89,6 +89,7 @@ impl Sheet {
         if first {
             unsafe {
                 let _ = ShowWindow(self.window, SW_SHOW);
+                crate::winkey::have_a_word();
                 let _ = SetForegroundWindow(self.window);
             }
         }
