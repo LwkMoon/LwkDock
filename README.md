@@ -4,6 +4,16 @@ A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native
 
 ![The dock in the Gold Moon theme](docs/gold-moon.png)
 
+## Download
+
+1. Get `LwkDock.exe` from the [latest release](https://github.com/LwkMoon/LwkDock/releases/latest) and put it in a folder where it can stay.
+2. Start it. Windows may say "Windows protected your PC", as the file is not signed: click "More info", then "Run anyway".
+3. Right-click the moon for the settings. "Start with Windows" is in there.
+
+To remove it, switch off "Start with Windows", right-click the moon, choose "Quit LwkDock", and delete the file. The settings are in `%APPDATA%\LwkDock`.
+
+This is an early version. So far it has been tried on one laptop with Windows 10 and one screen. If something is off on Windows 11, with more screens or in games, please [open an issue](https://github.com/LwkMoon/LwkDock/issues).
+
 ## What it does
 
 - Bends and blurs what is behind it through real glass, with a bright rim and a light that follows the cursor. Over a window the glass is live.
