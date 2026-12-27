@@ -62,12 +62,22 @@ pub fn class(w: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// Pets, widgets and the like: they float over everything and never take the
+/// keyboard, or let clicks through. They neither belong in the dock nor cover
+/// it, as most of their window is empty.
+fn overlay(style: WINDOW_EX_STYLE) -> bool {
+    style.contains(WS_EX_LAYERED) && (style.contains(WS_EX_TRANSPARENT) || style.contains(WS_EX_TOPMOST | WS_EX_NOACTIVATE))
+}
+
 fn look(w: HWND, known: &mut HashMap<isize, Id>) -> Option<Win> {
     unsafe {
         if !IsWindowVisible(w).as_bool() {
             return None;
         }
         let style = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+        if overlay(WINDOW_EX_STYLE(style)) {
+            return None;
+        }
         let app = style & WS_EX_APPWINDOW.0 != 0;
         if style & WS_EX_TOOLWINDOW.0 != 0 && !app {
             return None;
@@ -274,6 +284,17 @@ mod tests {
         let opera = pin(r"C:\Opera GX\launcher.exe", "");
         assert!(belongs(&opera, &id(r"C:\Opera GX\120.0\opera.exe", "")));
         assert!(!belongs(&opera, &id(r"C:\Opera GX Other\opera.exe", "")));
+    }
+
+    #[test]
+    fn overlays_are_not_apps() {
+        // LwkBuddy, with the cursor away from him and on him.
+        assert!(overlay(WINDOW_EX_STYLE(0x080C0138)));
+        assert!(overlay(WINDOW_EX_STYLE(0x080C0118)));
+        // Ordinary windows: Opera, a layered one, and one that stays on top.
+        assert!(!overlay(WINDOW_EX_STYLE(0x00000100)));
+        assert!(!overlay(WINDOW_EX_STYLE(0x00080100)));
+        assert!(!overlay(WINDOW_EX_STYLE(0x00080108)));
     }
 
     #[test]
