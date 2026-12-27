@@ -70,7 +70,7 @@ pub static THEMES: [Theme; 2] = [
         id: "clear",
         name: "Clear",
         tint: rgb(0xFFFFFF),
-        tint_range: (0.04, 0.70),
+        tint_range: (0.02, 0.45),
         rim: [1.0, 1.0, 1.0, 0.75],
         halo: [1.0, 1.0, 1.0, 0.0],
         shadow: 0.38,

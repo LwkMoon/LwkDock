@@ -176,9 +176,9 @@ pub fn name_of(pin: &Pin) -> String {
     let named = || unsafe {
         let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(&pin.path), None).ok()?;
         if pin.path.starts_with("shell:") {
-            return item.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| take(p));
+            return item.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(take);
         }
-        item.GetString(&PKEY_FileDescription).ok().map(|p| take(p))
+        item.GetString(&PKEY_FileDescription).ok().map(take)
     };
     let stem = || Path::new(&pin.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if pin.path.to_lowercase().ends_with(".lnk") {

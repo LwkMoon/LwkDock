@@ -180,6 +180,10 @@ struct App {
     /// The wallpaper, and a photo of what covers it.
     wall: Option<Scene>,
     photo: Option<Scene>,
+    /// The dock came up over a window, so its glass shows the photo.
+    over_window: bool,
+    /// Size of the loaded icons.
+    icon_px: i32,
     jobs: Sender<Job>,
     done: Receiver<Done>,
     known: HashMap<isize, Id>,
@@ -244,6 +248,8 @@ pub fn run(show_settings: bool) -> Result<()> {
             prefs: None,
             wall: None,
             photo: None,
+            over_window: false,
+            icon_px: 0,
             jobs,
             done,
             known: HashMap::new(),
@@ -296,7 +302,9 @@ impl App {
     fn main_loop(&mut self) {
         let mut msg = MSG::default();
         while !self.quit {
-            let busy = self.dirty || self.dock.moving() || self.prefs.as_ref().is_some_and(|p| p.dirty);
+            // Nothing can be drawn before the wallpaper is there.
+            let ready = self.wall.is_some();
+            let busy = ready && (self.dirty || self.dock.moving()) || self.prefs.as_ref().is_some_and(|p| p.dirty);
             unsafe {
                 // Sleeps here while nothing moves.
                 if !busy {
@@ -322,7 +330,7 @@ impl App {
             {
                 self.lost(e);
             }
-            if self.dirty || self.dock.moving() {
+            if self.wall.is_some() && (self.dirty || self.dock.moving()) {
                 self.frame();
             }
         }
@@ -384,7 +392,8 @@ impl App {
         }
         self.dock.step(dt);
         self.place_pad();
-        let scene = if self.covered { self.photo.as_ref().or(self.wall.as_ref()) } else { self.wall.as_ref() };
+        let photo = self.photo.as_ref().filter(|_| self.over_window);
+        let scene = photo.or(self.wall.as_ref());
         let (Some(surface), Some(scene)) = (&self.surface, scene) else { return };
         let drawn = self.dock.draw(&self.gfx, surface, scene, self.theme(), &self.settings).and_then(|_| surface.present());
         if let Err(e) = drawn {
@@ -397,7 +406,7 @@ impl App {
         log!("drawing: {e}");
         self.surface = None;
         (self.wall, self.photo) = (None, None);
-        self.dock.items.iter_mut().for_each(|i| i.bitmap = None);
+        self.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
         if let Some(p) = &mut self.prefs {
             p.forget_surface();
         }
@@ -452,15 +461,22 @@ impl App {
                 Hide::Smart => self.covered && !self.called,
                 Hide::Always => !self.called,
             };
-        // It is out of sight now, so it is not in the photo.
-        if !away && self.covered && self.dock.slide.x > 0.99 && !self.dock.slide.moving() {
+        if !self.covered {
+            self.over_window = false;
+        } else if !away && self.dock.slide.x > 0.99 && !self.dock.slide.moving() {
+            // The dock is out of sight now, so it is not in the photo.
             self.photo = picture::photo(self.strip()).and_then(|b| self.gfx.scene(&b.sharp, &b.soft)).ok();
+            self.over_window = true;
         }
         self.dock.slide.to = away as i32 as f32;
         if away {
             self.dock.hover.to = 0.0;
         }
         self.place_pad();
+        if self.full {
+            // A hidden window is not told that the mouse left it.
+            (self.on_pad, self.called) = (false, false);
+        }
         let show = if self.full { SW_HIDE } else { SW_SHOWNOACTIVATE };
         unsafe {
             let _ = ShowWindow(self.view, show);
@@ -522,6 +538,10 @@ impl App {
         let open = apps::windows(&mut self.known);
         let pins = self.settings.pins.clone().unwrap_or_default();
         let size = icon_size(&self.dock.m, &self.settings);
+        if size != self.icon_px {
+            self.icon_px = size;
+            self.dock.items.iter_mut().for_each(|i| i.asked = false);
+        }
         for pin in self.dock.sync(&pins, &open) {
             let _ = self.jobs.send(Job::Icon(pin, size));
         }
@@ -544,7 +564,12 @@ impl App {
             let _ = GetWindowRect(front, &mut r);
             let all = self.screen.all;
             let fills = r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom;
-            self.full = fills && !front.is_invalid() && !matches!(apps::class(front).as_str(), "Progman" | "WorkerW");
+            // With a taskbar that hides itself, maximised windows are as large as
+            // the screen too, but they still have a title bar.
+            let style = WINDOW_STYLE(GetWindowLongPtrW(front, GWL_STYLE) as u32);
+            let maximized = IsZoomed(front).as_bool() && style.contains(WS_CAPTION);
+            let desktop = matches!(apps::class(front).as_str(), "Progman" | "WorkerW");
+            self.full = fills && !maximized && !desktop && !front.is_invalid();
 
             // The window in front can also be moved or maximised by its own app.
             // Only its thread is watched: all of them would wake the dock too often.
@@ -770,6 +795,9 @@ impl App {
             Action::Changed => {
                 if let Err(e) = self.fit_screen() {
                     self.lost(e);
+                }
+                if icon_size(&self.dock.m, &self.settings) != self.icon_px {
+                    self.refresh();
                 }
                 self.show_or_hide();
                 // Not on every step of a slider.

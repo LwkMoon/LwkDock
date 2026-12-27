@@ -195,9 +195,9 @@ impl Prefs {
                     let _ = ReleaseCapture();
                 }
                 self.dirty = true;
-                let pressed = self.state.pressed.take();
-                if self.state.drag.take().is_none() && pressed.is_some() && pressed == under {
-                    return self.press(pressed.unwrap(), settings);
+                let (pressed, drag) = (self.state.pressed.take(), self.state.drag.take());
+                if let Some(c) = pressed.filter(|_| drag.is_none() && pressed == under) {
+                    return self.press(c, settings);
                 }
             }
             WM_KEYDOWN => return self.key(VIRTUAL_KEY(w.0 as u16), settings),

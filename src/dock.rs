@@ -5,7 +5,7 @@
 use crate::apps::{self, Id, Win};
 use crate::gfx::*;
 use crate::motion::*;
-use crate::settings::{Pin, Settings};
+use crate::settings::{Pin, SIZES, Settings};
 use crate::theme::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
@@ -24,6 +24,8 @@ pub struct Item {
     pub pinned: bool,
     pub windows: Vec<isize>,
     pub bitmap: Option<ID2D1Bitmap1>,
+    /// Its icon is on the way, or there is none.
+    pub asked: bool,
     pub grow: Spring,
     hop: Option<Hop>,
 }
@@ -41,7 +43,7 @@ impl Item {
     fn new(kind: Kind, pin: Pin, pinned: bool) -> Self {
         let mut grow = Spring::new(0.0, 17.0, 0.95);
         grow.to = 1.0;
-        Self { kind, pin, pinned, windows: Vec::new(), bitmap: None, grow, hop: None }
+        Self { kind, pin, pinned, windows: Vec::new(), bitmap: None, asked: false, grow, hop: None }
     }
 
     pub fn name(&self) -> &str {
@@ -70,13 +72,16 @@ impl Metrics {
     pub fn new(settings: &Settings, s: f32, width: f32) -> Self {
         let icon = settings.icon_size * s;
         let (over, under, margin) = (8.0 * s, 11.0 * s, 8.0 * s);
-        // Room for the largest icon while it hops, and the name above it.
-        let height = margin + under + icon * (1.0 + settings.magnification) + (icon * HOP_HEIGHT).max(46.0 * s);
+        // Room for the largest icon that can be chosen, and the name above it.
+        // Always the same, so nothing has to be made anew while a slider moves.
+        let height = margin + under + 2.0 * SIZES.1 * s + 46.0 * s;
         Self { s, icon, gap: 8.0 * s, pad: 7.0 * s, under, bar: over + icon + under, margin, width, height: height.ceil() }
     }
 }
 
 const HOP_HEIGHT: f32 = 0.45;
+/// How many icons to each side swell.
+const REACH: f32 = 2.7;
 
 pub struct Dock {
     pub items: Vec<Item>,
@@ -135,12 +140,13 @@ impl Dock {
         }
 
         let first_time = self.items.len() <= 1;
+        let pressed = self.pressed.take().and_then(|i| self.items.get(i)).map(|i| (i.kind, i.pin.path.clone()));
         let mut old: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
         let mut missing = Vec::new();
         for (kind, pin, pinned, windows) in want {
             let known = old.iter_mut().find(|o| o.as_ref().is_some_and(|i| i.kind == kind && i.pin.path == pin.path));
             let mut item = known.and_then(Option::take).unwrap_or_else(|| Item::new(kind, pin.clone(), pinned));
-            if item.bitmap.is_none() && kind == Kind::App {
+            if kind == Kind::App && !std::mem::replace(&mut item.asked, true) {
                 missing.push(pin.clone());
             }
             let name = if pin.name.is_empty() { std::mem::take(&mut item.pin.name) } else { pin.name.clone() };
@@ -161,7 +167,8 @@ impl Dock {
                 self.items.insert(at.min(self.items.len()), item);
             }
         }
-        self.pressed = None;
+        // The mouse button can be down right now.
+        self.pressed = pressed.and_then(|(kind, path)| self.items.iter().position(|i| i.kind == kind && i.pin.path == path));
         missing
     }
 
@@ -213,13 +220,14 @@ impl Dock {
             };
             self.items.iter().map(one).collect()
         };
-        // With very many apps, all icons get smaller, so that the row still fits.
-        let room = m.width - 2.0 * (m.pad + 12.0 * m.s) - m.icon;
+        // With very many apps everything gets smaller, so that the row still fits
+        // when it swells. A wave adds about `REACH` icons times its gain.
         let total: f32 = slots(m.icon).iter().map(|s| (s.width + m.gap) * s.grow).sum();
-        let icon = m.icon * (room / total).min(1.0);
-        let gain = self.hover.x.max(0.0);
-        let wave = Wave { cursor: self.cursor.x, amount: gain, gain: self.gain, reach: 2.7 * (icon + m.gap) };
-        self.placed = row(&slots(icon), m.gap, m.width / 2.0, &wave);
+        let most = total + REACH * m.icon * self.gain;
+        let k = ((m.width - 2.0 * (m.pad + 6.0 * m.s)) / most).min(1.0);
+        let (icon, gap) = (m.icon * k, m.gap * k);
+        let wave = Wave { cursor: self.cursor.x, amount: self.hover.x.max(0.0), gain: self.gain, reach: REACH * (icon + gap) };
+        self.placed = row(&slots(icon), gap, m.width / 2.0, &wave);
         self.icon = icon;
         let (l, r) = match (self.placed.first(), self.placed.last()) {
             (Some(a), Some(b)) => (a.x, b.x + b.w),
@@ -385,6 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn icons_are_asked_for_once() {
+        let mut d = dock();
+        assert_eq!(d.sync(&[pin("a")], &[win(1, "x")]).len(), 2);
+        assert_eq!(d.sync(&[pin("a")], &[win(1, "x"), win(2, "y")]).len(), 1);
+        assert!(d.sync(&[pin("a")], &[win(1, "x")]).is_empty());
+    }
+
+    #[test]
+    fn a_press_survives_a_change_in_the_row() {
+        let mut d = dock();
+        d.sync(&[pin("a"), pin("b")], &[]);
+        d.pressed = Some(2);
+        d.sync(&[pin("b")], &[win(1, "x")]);
+        assert_eq!(d.items[d.pressed.unwrap()].pin.path, "b.lnk");
+    }
+
+    #[test]
     fn many_apps_still_fit_on_the_screen() {
         let mut d = dock();
         let pins: Vec<Pin> = (0..60).map(|i| pin(&format!("p{i}"))).collect();
@@ -394,7 +419,7 @@ mod tests {
         for x in [20.0, 683.0, 1340.0] {
             d.cursor.jump(x);
             d.layout();
-            assert!(d.bar.x > -30.0 && d.bar.right() < 1396.0, "{:?}", d.bar);
+            assert!(d.bar.x >= 0.0 && d.bar.right() <= 1366.0, "{:?}", d.bar);
         }
     }
 

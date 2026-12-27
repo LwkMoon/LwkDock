@@ -45,12 +45,12 @@ pub fn wallpaper(monitor: RECT, strip: RECT) -> Backdrop {
             for i in 0..desktop.GetMonitorDevicePathCount().unwrap_or(0) {
                 let Ok(id) = desktop.GetMonitorDevicePathAt(i) else { continue };
                 if desktop.GetMonitorRECT(PCWSTR(id.0)).is_ok_and(|r| r == monitor) {
-                    path = desktop.GetWallpaper(PCWSTR(id.0)).map(|p| take(p)).unwrap_or_default();
+                    path = desktop.GetWallpaper(PCWSTR(id.0)).map(take).unwrap_or_default();
                 }
                 take(id);
             }
             if path.is_empty() {
-                path = desktop.GetWallpaper(None).map(|p| take(p)).unwrap_or_default();
+                path = desktop.GetWallpaper(None).map(take).unwrap_or_default();
             }
             if !path.is_empty() {
                 found = Some((path, fit));
@@ -107,7 +107,7 @@ fn lay(path: &str, fit: DESKTOP_WALLPAPER_POSITION, monitor: RECT, strip: RECT, 
             let at = ((t as usize + row) * out.width as usize + l as usize) * 4;
             out.pixels[at..at + stride].copy_from_slice(line);
         }
-        out.pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        out.pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         Ok(())
     }
 }
@@ -126,7 +126,7 @@ pub fn photo(area: RECT) -> Result<Backdrop> {
             let copied = BitBlt(dc, 0, 0, w, h, Some(screen), area.left, area.top, SRCCOPY);
             let _ = GdiFlush();
             let mut pixels = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
-            pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             copied.map(|_| Image { width: w as u32, height: h as u32, pixels })
@@ -212,7 +212,7 @@ pub fn icon(path: &str, size: i32) -> Option<Image> {
 fn used(img: &Image) -> f32 {
     let (w, h) = (img.width as usize, img.height as usize);
     let (mut l, mut r, mut t, mut b) = (w, 0, h, 0);
-    for (i, p) in img.pixels.chunks_exact(4).enumerate() {
+    for (i, p) in img.pixels.as_chunks::<4>().0.iter().enumerate() {
         if p[3] > 16 {
             (l, r, t, b) = (l.min(i % w), r.max(i % w + 1), t.min(i / w), b.max(i / w + 1));
         }
@@ -237,8 +237,8 @@ fn shell_icon(path: &str, size: i32) -> Option<Image> {
             return None;
         }
         // Without any alpha it is an old, opaque picture.
-        let opaque = pixels.chunks_exact(4).all(|p| p[3] == 0);
-        for p in pixels.chunks_exact_mut(4) {
+        let opaque = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for p in pixels.as_chunks_mut::<4>().0 {
             if opaque {
                 p[3] = 255;
             }
@@ -299,6 +299,6 @@ mod tests {
     fn blur_keeps_a_plain_colour() {
         let b = backdrop(Image { width: 37, height: 21, pixels: [10, 200, 90, 255].repeat(37 * 21) });
         assert_eq!((b.soft.width, b.soft.height), (10, 6));
-        assert!(b.soft.pixels.chunks_exact(4).all(|p| p == [10, 200, 90, 255]));
+        assert!(b.soft.pixels.as_chunks::<4>().0.iter().all(|p| *p == [10, 200, 90, 255]));
     }
 }
