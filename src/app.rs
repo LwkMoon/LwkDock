@@ -22,6 +22,7 @@ use crate::prefs::{Action, Prefs};
 use crate::settings::{self, Hide, Settings};
 use crate::status::{Sound, Status};
 use crate::theme::{self, Theme};
+use crate::winkey::Said;
 use crate::{status, system, taskbar, tray, winkey};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 mod center;
+mod keys;
 mod start;
 mod top;
 use windows::Win32::Foundation::*;
@@ -63,7 +65,7 @@ const WM_BIN: u32 = WM_APP + 5;
 const WM_BAR: u32 = WM_APP + 6;
 /// The volume changed.
 const WM_SOUND: u32 = WM_APP + 7;
-/// The Windows key was tapped.
+/// The Windows key was used.
 const WM_WINKEY: u32 = WM_APP + 8;
 
 // Timers.
@@ -80,6 +82,7 @@ const APPS: usize = 10;
 const OUTSIDE: usize = 11;
 const BESIDE: usize = 12;
 const NEWS: usize = 13;
+const HOLD: usize = 14;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -153,7 +156,7 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
         }
         INBOX.with_borrow_mut(|q| q.push(Msg { window: window.0 as isize, msg, w, l }));
     }
-    if matches!(msg, WM_SETTINGS | WM_QUIT_DOCK | WM_WINKEY) {
+    if matches!(msg, WM_SETTINGS | WM_QUIT_DOCK) || msg == WM_WINKEY && matches!(Said::unpack(w), Said::Tap | Said::Number(..)) {
         // The loop in `run` waits for as long as a menu is open.
         unsafe {
             let _ = EndMenu();
@@ -1487,7 +1490,7 @@ impl App {
                         // Also while a file is dragged there: then no message
                         // tells that the cursor is on the dock.
                         let there = !self.hidden() && unsafe { PtInRect(&self.here.pad_at, p).as_bool() };
-                        if there || self.zone().has(p) {
+                        if there || self.zone().has(p) || self.here.dock.numbers.to > 0.0 {
                             self.timer(LEAVE, STAY);
                         } else {
                             self.here.called = false;
@@ -1505,6 +1508,7 @@ impl App {
                     }
                     BESIDE => self.center_timer(),
                     NEWS => self.center_news(),
+                    HOLD => self.hold_timer(),
                     OUTSIDE => self.launcher_timer(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
@@ -1518,7 +1522,7 @@ impl App {
             WM_BIN if self.settings.bin => {
                 let _ = self.jobs.send(Job::Bin);
             }
-            WM_WINKEY => self.key_launcher(),
+            WM_WINKEY => self.windows_key(Said::unpack(m.w)),
             WM_SETTINGS => self.open_settings(),
             WM_QUIT_DOCK => self.quit = true,
             WM_SETTINGCHANGE if window.0 as isize == VIEW.get() => {

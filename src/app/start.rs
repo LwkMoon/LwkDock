@@ -45,7 +45,7 @@ impl App {
         self.launcher_waits(FIRST_PATIENCE);
     }
 
-    /// The Windows key was tapped. Opens it on the screen with the cursor.
+    /// The Windows key was tapped. Closes it, or opens it on the screen with the cursor.
     pub(super) fn key_launcher(&mut self) {
         let open = |p: &Panel| p.launch.as_ref().is_some_and(|l| !l.sheet.closing);
         if self.any(open) {

@@ -18,12 +18,14 @@ pub fn take(args: &[String]) -> Result<()> {
     if let Some(id) = args.get(1) {
         s.theme = id.clone();
     }
+    let mut numbers = false;
     for a in args.iter().skip(3) {
         match a.split_once('=') {
             Some(("size", "small")) => s.size = Size::Small,
             Some(("size", "large")) => s.size = Size::Large,
             Some(("glass", v)) => s.glass = v.parse().unwrap_or(s.glass),
             Some(("tiles", v)) => s.tiles = v == "1",
+            Some(("numbers", v)) => numbers = v == "1",
             _ => {}
         }
     }
@@ -145,6 +147,7 @@ pub fn take(args: &[String]) -> Result<()> {
     dock.gain = s.magnification;
     dock.show_bin = s.bin;
     dock.slide.jump(0.0);
+    dock.numbers.to = numbers as i32 as f32;
     // Only pinned apps: what else is open is nobody's business.
     let mut open = apps::windows(&mut HashMap::new());
     open.retain(|w| pins.iter().any(|p| apps::belongs(p, &w.id)));

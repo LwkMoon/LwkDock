@@ -76,6 +76,9 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | Drop a file | Apps, shortcuts and folders are added. On the Recycle Bin, files are thrown away. |
 | Right-click an app | Its windows, new window, keep in or remove from the dock, close |
 | Click the moon, or tap the Windows key | The launcher. Another tap closes it. |
+| Windows key and 1 to 9 | The app at that place in the dock, just like a click on it. 0 is the tenth. |
+| Windows key, Shift and a number | New window of that app |
+| Hold the Windows key | The dock comes out and shows the numbers |
 | Right-click the moon | The Windows Start menu, settings, quit, and the taskbar for a moment if it is put away |
 | Click the moon in the menu bar | The launcher, Task Manager, settings, lock, sleep, restart, shut down |
 | Click the arrow or the volume in the menu bar | The control centre |
@@ -85,9 +88,9 @@ Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open e
 
 ## Good to know
 
-- Shortcuts such as Win+E stay as they are, and Ctrl+Esc still opens the Windows Start menu. In a game that fills the screen the Windows key does what it always did. To have it back everywhere, switch off "Windows key" in the settings.
-- For that key LwkDock has to see key presses. It only looks whether the Windows key was pressed alone, and keeps nothing.
-- While a program that runs as administrator is in front, Windows does not show key presses to other apps, so there the key opens the Windows Start menu.
+- Other shortcuts such as Win+E stay as they are, and Ctrl+Esc still opens the Windows Start menu. In a game that fills the screen the Windows key does what it always did. To have it back everywhere, switch off "Windows key" in the settings.
+- For that key LwkDock has to see key presses. It only looks at the Windows key and what is pressed with it, and keeps nothing.
+- While a program that runs as administrator is in front, Windows does not show key presses to other apps, so there the key opens the Windows Start menu, and numbers go by the Windows taskbar.
 - Files are found with the search index of Windows, in your own user folder. Folders that are left out of the index are not searched.
 - While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
 - Live glass needs Windows 10 version 2004 or newer. Before that, it is the photo too.

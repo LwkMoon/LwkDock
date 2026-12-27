@@ -118,6 +118,8 @@ pub struct Dock {
     pub hover: Spring,
     /// 0 = up, 1 = away below the edge.
     pub slide: Spring,
+    /// Shows which number opens which app.
+    pub numbers: Spring,
     tip: Spring,
     tip_text: String,
     pub pressed: Option<usize>,
@@ -143,6 +145,7 @@ impl Dock {
             cursor: Spring::new(0.0, 60.0, 1.0),
             hover: Spring::new(0.0, 20.0, 1.0),
             slide: Spring::new(1.0, 15.0, 0.95),
+            numbers: Spring::new(0.0, 24.0, 0.8),
             tip: Spring::new(0.0, 24.0, 1.0),
             tip_text: String::new(),
             pressed: None,
@@ -218,7 +221,7 @@ impl Dock {
     }
 
     pub fn moving(&self) -> bool {
-        [&self.cursor, &self.hover, &self.slide, &self.tip].iter().any(|s| s.moving())
+        [&self.cursor, &self.hover, &self.slide, &self.tip, &self.numbers].iter().any(|s| s.moving())
             || self.items.iter().any(|i| i.grow.moving() || i.hop.is_some() || i.shift.moving() || i.lift.moving())
     }
 
@@ -227,6 +230,7 @@ impl Dock {
         self.hover.step(dt, 0.002);
         self.slide.step(dt, 0.002);
         self.tip.step(dt, 0.01);
+        self.numbers.step(dt, 0.01);
         for i in &mut self.items {
             i.grow.step(dt, 0.002);
             i.shift.step(dt, 0.2);
@@ -288,6 +292,12 @@ impl Dock {
         };
         let down = self.slide.x * (m.bar + m.margin + 4.0 * m.s);
         self.bar = Rect::new(l - m.pad, m.height - m.margin - m.bar + down, r - l + 2.0 * m.pad, m.bar);
+    }
+
+    /// The apps that a number opens, in the order they have in the dock.
+    pub fn numbered(&self) -> impl Iterator<Item = usize> {
+        let app = |i: &usize| self.items[*i].kind == Kind::App && self.items[*i].grow.to > 0.0;
+        (0..self.items.len()).filter(app).take(10)
     }
 
     pub fn pointed(&self) -> Option<usize> {
@@ -413,6 +423,16 @@ impl Dock {
                     c.dot(r.cx(), self.bar.bottom() - m.under * 0.5, (m.icon * 0.045).max(1.5 * s), fade(theme.dot, shown));
                 }
             }
+            let a = self.numbers.x.max(0.0);
+            for (n, i) in self.numbered().enumerate().filter(|_| a > 0.01) {
+                // On the upper left corner of the icon.
+                let (r, size) = (self.spot(i), (self.icon * 0.27).max(8.0 * s) * a);
+                let (x, y) = (r.x + r.w * 0.10, r.y + r.w * 0.08);
+                c.dot(x, y, size + s, fade(theme.label, a.min(1.0)));
+                c.dot(x, y, size, fade(theme.accent, a.min(1.0)));
+                let digit = Rect::new(x - size, y - size, 2.0 * size, 2.0 * size - 0.5 * s);
+                c.text(&((n + 1) % 10).to_string(), digit, size * 1.35, true, Align::Center, fade(theme.on_accent, a.min(1.0)));
+            }
             if let (Some(d), Some(r)) = (&self.drag, self.dragged()) {
                 self.icon(c, &self.items[d.i], r, if d.out { 0.55 } else { 0.95 }, theme, settings.tiles);
             }
@@ -518,6 +538,18 @@ mod tests {
         d.sync(&[pin("a"), pin("b")], &[win(1, "b"), win(2, "x"), win(3, "b")]);
         assert_eq!(names(&d), ["moon", "a", "b", "|", "x"]);
         assert_eq!(d.items[2].windows, [1, 3]);
+    }
+
+    #[test]
+    fn numbers_go_from_left_to_right() {
+        let mut d = dock();
+        d.show_bin = true;
+        d.sync(&[pin("a"), pin("b")], &[win(1, "x")]);
+        let found: Vec<_> = d.numbered().map(|i| d.items[i].pin.exe.clone()).collect();
+        assert_eq!(found, [r"C:\a.exe", r"C:\b.exe", r"C:\x.exe"]);
+        let many: Vec<Pin> = (0..14).map(|i| pin(&i.to_string())).collect();
+        d.sync(&many, &[]);
+        assert_eq!(d.numbered().count(), 10);
     }
 
     #[test]

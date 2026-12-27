@@ -348,7 +348,7 @@ fn title(c: Control) -> (&'static str, &'static str) {
         Live => ("Live glass", "Shows what moves behind the dock"),
         Bin => ("Recycle Bin", "At the end of the dock"),
         Everywhere => ("On every screen", "Not only on the main one"),
-        WindowsKey => ("Windows key", "Opens the launcher"),
+        WindowsKey => ("Windows key", "Launcher, and apps with 1 to 9"),
         MenuBar => ("Menu bar", "At the top: app, network and time"),
         Taskbar => ("Replace the taskbar", "It comes back when LwkDock quits"),
         Autostart => ("Start with Windows", ""),

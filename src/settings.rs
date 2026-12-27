@@ -71,7 +71,7 @@ pub struct Settings {
     pub menu_bar: bool,
     /// The taskbar of Windows is away while LwkDock runs.
     pub replace_taskbar: bool,
-    /// A tap of the Windows key opens the launcher.
+    /// A tap of the Windows key opens the launcher, and with a number an app.
     pub windows_key: bool,
     /// Nothing here yet: take over what is pinned to the taskbar.
     pub pins: Option<Vec<Pin>>,
