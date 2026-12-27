@@ -244,6 +244,31 @@ impl Gfx {
         }
     }
 
+    /// Fetches a picture from the graphics card.
+    pub fn read(&self, texture: &ID3D11Texture2D) -> Result<Image> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let (width, height) = (desc.Width, desc.Height);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut copy = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
+            let copy = copy.ok_or(E_FAIL)?;
+            self.context.CopyResource(&copy, texture);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let row = width as usize * 4;
+            let mut pixels = Vec::with_capacity(row * height as usize);
+            for y in 0..height as usize {
+                pixels.extend_from_slice(std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), row));
+            }
+            self.context.Unmap(&copy, 0);
+            Ok(Image { width, height, pixels })
+        }
+    }
+
     /// Blurs from left to right while it gets smaller, or from top to bottom.
     pub fn soften(&self, from: &Target, to: &Target, down: bool) {
         let (w, h) = to.size;
@@ -440,26 +465,7 @@ impl Surface {
     }
 
     pub fn read(&self, gfx: &Gfx) -> Result<Image> {
-        unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            self.texture.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let mut copy = None;
-            gfx.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
-            let copy = copy.ok_or(E_FAIL)?;
-            gfx.context.CopyResource(&copy, &self.texture);
-            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            gfx.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-            let row = self.width as usize * 4;
-            let mut pixels = Vec::with_capacity(row * self.height as usize);
-            for y in 0..self.height as usize {
-                pixels.extend_from_slice(std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), row));
-            }
-            gfx.context.Unmap(&copy, 0);
-            Ok(Image { width: self.width, height: self.height, pixels })
-        }
+        gfx.read(&self.texture)
     }
 
     pub fn bitmap(&self, img: &Image) -> Result<ID2D1Bitmap1> {

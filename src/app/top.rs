@@ -91,6 +91,8 @@ impl App {
         let title = String::from_utf16_lossy(&buf[..n]);
         let known = self.here.dock.items.iter().find(|i| i.windows.contains(&(front.0 as isize)));
         let (app, title) = match known {
+            // The name comes a moment after the window.
+            Some(i) if i.pin.name.is_empty() => (title, String::new()),
             Some(i) => (i.pin.name.clone(), title),
             None if matches!(apps::class(front).as_str(), "Progman" | "WorkerW" | "") => ("Desktop".into(), String::new()),
             // A menu, or the dock itself: what was in front before still counts.

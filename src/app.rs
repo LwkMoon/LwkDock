@@ -65,6 +65,7 @@ const SAVE: usize = 5;
 const COVER: usize = 6;
 const PEEK: usize = 7;
 const TICK: usize = 8;
+const AWAY: usize = 9;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -318,6 +319,8 @@ impl Panel {
             let pad = make(quiet, PAD_CLASS)?;
             // Nearly invisible: windows that cannot be seen at all get no clicks.
             SetLayeredWindowAttributes(pad, COLORREF(0), 1, LWA_ALPHA)?;
+            // Without this Windows cannot leave the view out of the live picture.
+            SetLayeredWindowAttributes(view, COLORREF(0), 255, LWA_ALPHA)?;
             DragAcceptFiles(pad, true);
             (view, pad)
         };
@@ -468,9 +471,10 @@ pub fn run(show_settings: bool) -> Result<()> {
             app.hooks.push(SetWinEventHook(from, to, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
         }
         app.bin_watch = apps::watch_bin(view, WM_BIN);
-        // Also brings it back if the last time ended badly.
-        app.apply_taskbar();
         app.fit_all();
+        // Last, as Windows can take a while for it. Also brings the taskbar back if
+        // the last time ended badly.
+        main_timer(AWAY, 300);
         if show_settings {
             app.open_settings();
         }
@@ -554,7 +558,9 @@ impl App {
     /// Everything on this screen that has to be drawn.
     fn draw(&mut self) {
         if let Some(live) = &mut self.here.live {
-            match live.update(&self.gfx) {
+            // The rim shows a little of what lies next to it.
+            let glass = self.here.dock.bar.grow(14.0 * self.here.dock.m.s);
+            match live.update(&self.gfx, glass) {
                 Ok(new) => self.here.dirty |= new,
                 Err(e) => {
                     // Happens when the screen changes, or is locked.
@@ -1331,6 +1337,7 @@ impl App {
                     }
                     WALLPAPER => self.each(Self::ask_wallpaper),
                     TICK => self.tick(),
+                    AWAY => self.apply_taskbar(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
                 }
@@ -1398,13 +1405,12 @@ impl App {
                 }),
                 Done::Wallpaper(b, strip) => self.each(|a| a.take_wallpaper(&b, strip)),
                 Done::Bin(full) => self.each(|a| a.here.dock.bin_full = full),
-                Done::Status(s) => {
-                    self.status = s;
-                    self.fill_bars();
-                }
+                Done::Status(s) => self.status = s,
             }
             self.each(|a| a.here.dirty = true);
         }
+        // There may be a new name or status for them.
+        self.fill_bars();
     }
 }
 

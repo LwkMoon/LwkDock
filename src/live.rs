@@ -5,6 +5,7 @@
 //! Copy and blur stay on the graphics card.
 
 use crate::gfx::*;
+use crate::picture::Image;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -25,6 +26,8 @@ pub struct Live {
     half_soft: Target,
     pub scene: Scene,
     soft: Target,
+    /// The blurred copy as it was last time.
+    before: Vec<u8>,
     first: bool,
 }
 
@@ -68,7 +71,7 @@ impl Live {
                 bottom: strip.bottom - screen.top,
             };
             let scene = Scene::of(&sharp, &soft);
-            Ok(Self { window, output, strip, sharp, half_soft, scene, soft, first: true })
+            Ok(Self { window, output, strip, sharp, half_soft, scene, soft, before: Vec::new(), first: true })
         }
     }
 
@@ -77,9 +80,9 @@ impl Live {
         !self.first
     }
 
-    /// Takes over what changed on the screen. Returns whether something did, in
-    /// the strip.
-    pub fn update(&mut self, gfx: &Gfx) -> Result<bool> {
+    /// Takes over what changed on the screen. Returns whether something did
+    /// behind the glass, which lies at `glass` in the strip.
+    pub fn update(&mut self, gfx: &Gfx, glass: Rect) -> Result<bool> {
         unsafe {
             let (mut info, mut picture) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
             // The first picture can be waited for: there is always one.
@@ -102,8 +105,15 @@ impl Live {
             if new {
                 gfx.soften(&self.sharp, &self.half_soft, false);
                 gfx.soften(&self.half_soft, &self.soft, true);
+                // Windows also reports each time the dock itself was drawn,
+                // although it is not in the picture. Without this look, one
+                // frame would ask for the next, for ever.
+                let now = gfx.read(&self.soft.texture)?;
+                let same = same_in(&now, &self.before, glass);
+                self.before = now.pixels;
+                return Ok(!same);
             }
-            Ok(new)
+            Ok(false)
         }
     }
 
@@ -131,6 +141,21 @@ impl Live {
     }
 }
 
+/// Whether a blurred picture is as before in one part, given in full size.
+fn same_in(now: &Image, before: &[u8], part: Rect) -> bool {
+    let cells = |from: f32, to: f32, most: u32| {
+        let end = ((to / SMALLER as f32).ceil().max(0.0) as usize).min(most as usize);
+        ((from / SMALLER as f32).max(0.0) as usize).min(end)..end
+    };
+    let (rows, columns) = (cells(part.y, part.bottom(), now.height), cells(part.x, part.right(), now.width));
+    before.len() == now.pixels.len()
+        && rows.into_iter().all(|y| {
+            let row = y * now.width as usize;
+            let bytes = (row + columns.start) * 4..(row + columns.end) * 4;
+            now.pixels[bytes.clone()] == before[bytes]
+        })
+}
+
 fn show_in_pictures(window: HWND) {
     unsafe {
         let _ = SetWindowDisplayAffinity(window, WDA_NONE);
@@ -140,5 +165,25 @@ fn show_in_pictures(window: HWND) {
 impl Drop for Live {
     fn drop(&mut self) {
         show_in_pictures(self.window);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_behind_the_glass_counts() {
+        let before = vec![0u8; 40 * 10 * 4];
+        let glass = Rect::new(40.0, 20.0, 80.0, 40.0);
+        let changed = |x: usize, y: usize| {
+            let mut now = Image { width: 40, height: 10, pixels: before.clone() };
+            now.pixels[(y * 40 + x) * 4] = 9;
+            !same_in(&now, &before, glass)
+        };
+        assert!(changed(10, 5) && changed(29, 9));
+        assert!(!changed(9, 5) && !changed(30, 9) && !changed(20, 4));
+        // The first picture is always new.
+        assert!(!same_in(&Image { width: 40, height: 10, pixels: before.clone() }, &[], glass));
     }
 }
