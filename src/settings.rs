@@ -59,6 +59,10 @@ pub struct Settings {
     pub labels: bool,
     /// A rounded tile behind every icon.
     pub tiles: bool,
+    /// Live pictures of the windows of an app, above its icon.
+    pub previews: bool,
+    /// The Recycle Bin at the end of the dock.
+    pub bin: bool,
     /// Nothing here yet: take over what is pinned to the taskbar.
     pub pins: Option<Vec<Pin>>,
 }
@@ -73,6 +77,8 @@ impl Default for Settings {
             hide: Hide::Smart,
             labels: true,
             tiles: false,
+            previews: true,
+            bin: true,
             pins: None,
         }
     }
@@ -89,7 +95,7 @@ impl Settings {
     }
 }
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("LWKDOCK_DIR") {
         return d.into();
     }

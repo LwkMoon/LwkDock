@@ -16,6 +16,8 @@ pub enum Kind {
     App,
     /// The line between pinned apps and the others.
     Rule,
+    /// The Recycle Bin.
+    Bin,
 }
 
 pub struct Item {
@@ -28,6 +30,18 @@ pub struct Item {
     pub asked: bool,
     pub grow: Spring,
     hop: Option<Hop>,
+    /// How far it still is from its place, after it or a neighbour moved.
+    shift: Spring,
+    lift: Spring,
+}
+
+/// An icon that is carried by the cursor.
+pub struct Drag {
+    pub i: usize,
+    x: f32,
+    y: f32,
+    /// Pulled off the dock: letting go here removes it.
+    pub out: bool,
 }
 
 struct Hop {
@@ -43,12 +57,24 @@ impl Item {
     fn new(kind: Kind, pin: Pin, pinned: bool) -> Self {
         let mut grow = Spring::new(0.0, 17.0, 0.95);
         grow.to = 1.0;
-        Self { kind, pin, pinned, windows: Vec::new(), bitmap: None, asked: false, grow, hop: None }
+        Self {
+            kind,
+            pin,
+            pinned,
+            windows: Vec::new(),
+            bitmap: None,
+            asked: false,
+            grow,
+            hop: None,
+            shift: Spring::new(0.0, 22.0, 0.95),
+            lift: Spring::new(0.0, 22.0, 0.95),
+        }
     }
 
     pub fn name(&self) -> &str {
         match self.kind {
             Kind::Moon => "Start",
+            Kind::Bin => "Recycle Bin",
             _ => &self.pin.name,
         }
     }
@@ -95,6 +121,12 @@ pub struct Dock {
     tip: Spring,
     tip_text: String,
     pub pressed: Option<usize>,
+    pub drag: Option<Drag>,
+    /// No names above icons, as something else is there.
+    pub quiet: bool,
+    /// Whether the Recycle Bin is in the dock, and has something in it.
+    pub show_bin: bool,
+    pub bin_full: bool,
     pub placed: Vec<Placed>,
     pub bar: Rect,
     /// How much larger icons get under the cursor.
@@ -114,6 +146,10 @@ impl Dock {
             tip: Spring::new(0.0, 24.0, 1.0),
             tip_text: String::new(),
             pressed: None,
+            drag: None,
+            quiet: false,
+            show_bin: false,
+            bin_full: false,
             placed: Vec::new(),
             bar: Rect::default(),
             gain: 0.0,
@@ -137,6 +173,9 @@ impl Dock {
         // to the end, the others keep their place.
         let place = |p: &Pin| self.items.iter().position(|i| i.pin.path == p.path).unwrap_or(usize::MAX);
         want[first_open..].sort_by_key(|(_, p, ..)| place(p));
+        if self.show_bin {
+            want.push((Kind::Bin, Pin::default(), false, vec![]));
+        }
         if want.len() > first_open {
             want.insert(first_open, (Kind::Rule, Pin::default(), false, vec![]));
         }
@@ -180,7 +219,7 @@ impl Dock {
 
     pub fn moving(&self) -> bool {
         [&self.cursor, &self.hover, &self.slide, &self.tip].iter().any(|s| s.moving())
-            || self.items.iter().any(|i| i.grow.moving() || i.hop.is_some())
+            || self.items.iter().any(|i| i.grow.moving() || i.hop.is_some() || i.shift.moving() || i.lift.moving())
     }
 
     pub fn step(&mut self, dt: f32) {
@@ -190,6 +229,8 @@ impl Dock {
         self.tip.step(dt, 0.01);
         for i in &mut self.items {
             i.grow.step(dt, 0.002);
+            i.shift.step(dt, 0.2);
+            i.lift.step(dt, 0.2);
             if let Some(h) = &mut i.hop {
                 let before = (h.t / HOP) as u32;
                 h.t += dt;
@@ -200,10 +241,20 @@ impl Dock {
                 }
             }
         }
-        self.items.retain(|i| i.grow.to > 0.0 || i.grow.moving());
+        // Not while the mouse holds one: the others would change their number.
+        if self.pressed.is_none() && self.drag.is_none() {
+            self.items.retain(|i| i.grow.to > 0.0 || i.grow.moving());
+        }
         self.layout();
         // The name belongs to the icon under the cursor.
-        match self.pointed().filter(|_| self.hover.to > 0.0) {
+        if let Some(d) = &self.drag {
+            if d.out {
+                self.tip_text = "Remove from dock".into();
+            }
+            self.tip.to = d.out as i32 as f32;
+            return;
+        }
+        match self.pointed().filter(|_| self.hover.to > 0.0 && !self.quiet) {
             Some(i) if !self.items[i].name().is_empty() => {
                 self.tip_text = self.items[i].name().to_string();
                 self.tip.to = 1.0;
@@ -245,12 +296,78 @@ impl Dock {
         (self.items.get(i)?.kind != Kind::Rule).then_some(i)
     }
 
+    pub fn grab(&mut self, i: usize) {
+        self.pressed = None;
+        self.drag = Some(Drag { i, x: self.cursor.to, y: self.bar.cy(), out: false });
+    }
+
+    /// Carries the icon to a place, and makes room for it there.
+    pub fn drag_to(&mut self, x: f32, y: f32) {
+        let Some(d) = &mut self.drag else { return };
+        (d.x, d.y) = (x, y);
+        let (from, pinned) = (d.i, self.items[d.i].pinned);
+        d.out = pinned && y < self.bar.y - self.m.icon * 0.9;
+        self.items[from].grow.to = if d.out { 0.0 } else { 1.0 };
+        if d.out {
+            return;
+        }
+        // Pinned apps stay on their side of the line. The others can cross it,
+        // which pins them. The moon and the bin keep their places.
+        let apps = |i: &Item| if pinned { i.kind == Kind::App && i.pinned } else { matches!(i.kind, Kind::App | Kind::Rule) };
+        let last = self.items.iter().rposition(apps).unwrap_or(from);
+        let middle = |i: usize| self.placed[i].x + self.placed[i].w / 2.0;
+        let mut to = from;
+        while to < last && x > middle(to + 1) {
+            to += 1;
+        }
+        while to > 1 && x < middle(to - 1) {
+            to -= 1;
+        }
+        if to == from {
+            return;
+        }
+        let mut before: Vec<f32> = (0..self.items.len()).map(middle).collect();
+        let (old, item) = (before.remove(from), self.items.remove(from));
+        before.insert(to, old);
+        self.items.insert(to, item);
+        self.drag.as_mut().unwrap().i = to;
+        self.layout();
+        for (i, old) in before.into_iter().enumerate() {
+            self.items[i].shift.x += old - (self.placed[i].x + self.placed[i].w / 2.0);
+        }
+    }
+
+    /// Lets go of the icon. Returns the apps that are pinned from now on.
+    pub fn release(&mut self) -> Option<Vec<Pin>> {
+        let at = self.dragged()?;
+        let d = self.drag.take()?;
+        if !d.out {
+            // It glides from the cursor to its place.
+            let place = self.spot(d.i);
+            let item = &mut self.items[d.i];
+            item.shift.x += at.cx() - place.cx();
+            item.lift.x = place.cy() - at.cy();
+        }
+        let line = self.items.iter().position(|i| i.kind == Kind::Rule).unwrap_or(self.items.len());
+        let kept = self.items[..line].iter().filter(|i| i.kind == Kind::App && i.grow.to > 0.0);
+        Some(kept.map(|i| i.pin.clone()).collect())
+    }
+
+    /// Where the icon is that the cursor carries.
+    fn dragged(&self) -> Option<Rect> {
+        let d = self.drag.as_ref()?;
+        let size = self.icon * (1.0 + 0.7 * self.gain);
+        let (top, bottom) = (size / 2.0, self.bar.bottom() - self.m.under - size / 2.0);
+        Some(Rect::new(d.x - size / 2.0, d.y.clamp(top, bottom.max(top)) - size / 2.0, size, size))
+    }
+
     /// Where icon `i` is drawn.
     pub fn spot(&self, i: usize) -> Rect {
         let (p, item) = (&self.placed[i], &self.items[i]);
         let size = self.icon * p.scale * item.grow.x.clamp(0.0, 1.0);
         let up = item.hop.as_ref().map_or(0.0, |h| hop(h.t) * self.m.icon * HOP_HEIGHT);
-        let r = Rect::new(p.x + (p.w - size) / 2.0, self.bar.bottom() - self.m.under - size - up, size, size);
+        let x = p.x + (p.w - size) / 2.0 + item.shift.x;
+        let r = Rect::new(x, self.bar.bottom() - self.m.under - size - up - item.lift.x, size, size);
         // At rest on whole pixels, which keeps icons sharp.
         if self.moving() { r } else { Rect::new(r.x.round(), r.y.round(), r.w.round(), r.h.round()) }
     }
@@ -279,6 +396,9 @@ impl Dock {
         to.glass(gfx, &glass, scene);
         to.draw(gfx, |c| {
             for (i, item) in self.items.iter().enumerate() {
+                if self.drag.as_ref().is_some_and(|d| d.i == i) {
+                    continue;
+                }
                 let r = self.spot(i);
                 let shown = item.grow.x.clamp(0.0, 1.0);
                 if item.kind == Kind::Rule {
@@ -293,7 +413,10 @@ impl Dock {
                     c.dot(r.cx(), self.bar.bottom() - m.under * 0.5, (m.icon * 0.045).max(1.5 * s), fade(theme.dot, shown));
                 }
             }
-            if settings.labels && self.tip.x > 0.01 {
+            if let (Some(d), Some(r)) = (&self.drag, self.dragged()) {
+                self.icon(c, &self.items[d.i], r, if d.out { 0.55 } else { 0.95 }, theme, settings.tiles);
+            }
+            if (settings.labels || self.drag.is_some()) && self.tip.x > 0.01 {
                 self.label(c, theme);
             }
         })
@@ -301,11 +424,14 @@ impl Dock {
 
     fn icon(&self, c: &Canvas, item: &Item, r: Rect, opacity: f32, theme: &Theme, tiles: bool) {
         let radius = r.w * 0.235;
-        if item.kind == Kind::Moon {
-            // The crescent of LwkMoon, on a tile of night sky.
+        if matches!(item.kind, Kind::Moon | Kind::Bin) {
+            // On a tile of night sky.
             let line = (r.w * 0.022).max(1.0);
             c.fill_gradient(r.grow(-r.w * 0.04), radius, fade(rgb(0x2A241B), opacity), fade(rgb(0x0C0A08), opacity));
             c.outline(r.grow(-r.w * 0.04), radius, line, fade(AMBER, 0.45 * opacity));
+            if item.kind == Kind::Bin {
+                return bin(c, r, self.bin_full, opacity);
+            }
             c.moon(r.cx() - r.w * 0.02, r.cy() + r.w * 0.01, r.w * 0.27, fade(CREAM, opacity), fade(GOLD, opacity));
             c.dot(r.cx() + r.w * 0.20, r.cy() - r.w * 0.17, r.w * 0.026, fade(CREAM, opacity));
             return;
@@ -324,8 +450,8 @@ impl Dock {
     }
 
     fn label(&self, c: &Canvas, theme: &Theme) {
-        let (Some(i), s) = (self.pointed(), self.m.s) else { return };
-        let (icon, a) = (self.spot(i), self.tip.x.clamp(0.0, 1.0));
+        let (place, s) = (self.dragged().or_else(|| self.pointed().map(|i| self.spot(i))), self.m.s);
+        let (Some(icon), a) = (place, self.tip.x.clamp(0.0, 1.0)) else { return };
         let size = 12.5 * s;
         let w = (c.gfx.text_width(&self.tip_text, size, true) + 22.0 * s).min(280.0 * s).ceil();
         let h = 26.0 * s;
@@ -335,6 +461,25 @@ impl Dock {
         c.outline(r, 9.0 * s, s.max(1.0), fade(theme.rim, 0.45 * a));
         let inner = Rect::new(r.x + 10.0 * s, r.y - 0.5 * s, r.w - 20.0 * s, r.h);
         c.text(&self.tip_text, inner, size, true, Align::Center, fade(theme.label_text, a));
+    }
+}
+
+/// The Recycle Bin in gold: a can with a lid, or with paper in it.
+fn bin(c: &Canvas, r: Rect, full: bool, opacity: f32) {
+    let w = r.w;
+    let at = |x: f32, y: f32, wide: f32, high: f32| Rect::new(r.cx() + x * w, r.cy() + y * w, wide * w, high * w);
+    let (cream, gold, dark) = (fade(CREAM, opacity), fade(GOLD, opacity), fade(rgb(0x1A140B), 0.55 * opacity));
+    if full {
+        c.dot(r.cx() - 0.075 * w, r.cy() - 0.13 * w, 0.085 * w, fade(rgb(0xFFF6E6), opacity));
+        c.dot(r.cx() + 0.085 * w, r.cy() - 0.15 * w, 0.075 * w, cream);
+        c.dot(r.cx() + 0.01 * w, r.cy() - 0.21 * w, 0.07 * w, fade(rgb(0xFFF1D8), opacity));
+    } else {
+        c.fill(at(-0.06, -0.245, 0.12, 0.05), 0.02 * w, gold);
+        c.fill(at(-0.21, -0.205, 0.42, 0.055), 0.025 * w, cream);
+    }
+    c.fill_gradient(at(-0.165, -0.115, 0.33, 0.355), 0.05 * w, cream, gold);
+    for x in [-0.085, 0.0, 0.085] {
+        c.fill(at(x - 0.012, -0.05, 0.024, 0.22), 0.012 * w, dark);
     }
 }
 
@@ -361,6 +506,7 @@ mod tests {
         let show = |i: &Item| match i.kind {
             Kind::Rule => "|".to_string(),
             Kind::Moon => "moon".to_string(),
+            Kind::Bin => "bin".to_string(),
             Kind::App => i.pin.path.trim_start_matches("C:\\").split('.').next().unwrap().to_string(),
         };
         d.items.iter().filter(|i| i.grow.to > 0.0).map(show).collect()
@@ -423,6 +569,65 @@ mod tests {
             d.layout();
             assert!(d.bar.x >= 0.0 && d.bar.right() <= 1366.0, "{:?}", d.bar);
         }
+    }
+
+    fn drag(d: &mut Dock, i: usize, to: usize) {
+        d.layout();
+        let x = d.placed[to].x + d.placed[to].w / 2.0;
+        d.cursor.jump(x);
+        d.grab(i);
+        let over = if to > i { 1.0 } else { -1.0 };
+        d.drag_to(x + over, d.bar.cy());
+    }
+
+    #[test]
+    fn dragging_changes_the_order() {
+        let mut d = dock();
+        d.show_bin = true;
+        d.sync(&[pin("a"), pin("b"), pin("c")], &[win(1, "x")]);
+        assert_eq!(names(&d), ["moon", "a", "b", "c", "|", "x", "bin"]);
+        drag(&mut d, 1, 3);
+        assert_eq!(names(&d), ["moon", "b", "c", "a", "|", "x", "bin"]);
+        let pins = d.release().unwrap();
+        assert_eq!(pins, [pin("b"), pin("c"), pin("a")]);
+        d.sync(&pins, &[win(1, "x")]);
+        assert_eq!(names(&d), ["moon", "b", "c", "a", "|", "x", "bin"]);
+    }
+
+    #[test]
+    fn pinned_apps_stay_between_the_moon_and_the_line() {
+        let mut d = dock();
+        d.show_bin = true;
+        d.sync(&[pin("a"), pin("b")], &[win(1, "x")]);
+        drag(&mut d, 1, 6 - 1);
+        assert_eq!(names(&d), ["moon", "b", "a", "|", "x", "bin"]);
+        d.release();
+        drag(&mut d, 2, 0);
+        assert_eq!(names(&d), ["moon", "a", "b", "|", "x", "bin"]);
+    }
+
+    #[test]
+    fn an_open_app_is_pinned_by_dragging_it_over_the_line() {
+        let mut d = dock();
+        d.sync(&[pin("a"), pin("b")], &[win(1, "x")]);
+        drag(&mut d, 4, 2);
+        let pins = d.release().unwrap();
+        assert_eq!(pins.iter().map(|p| p.exe.as_str()).collect::<Vec<_>>(), ["C:\\a.exe", "C:\\x.exe", "C:\\b.exe"]);
+    }
+
+    #[test]
+    fn pulling_an_icon_off_removes_it() {
+        let mut d = dock();
+        d.sync(&[pin("a"), pin("b")], &[]);
+        d.layout();
+        d.grab(1);
+        d.drag_to(600.0, d.bar.y - 60.0);
+        assert!(d.drag.as_ref().unwrap().out);
+        // Thought better of it, then did it anyway.
+        d.drag_to(600.0, d.bar.cy());
+        assert!(!d.drag.as_ref().unwrap().out);
+        d.drag_to(600.0, d.bar.y - 60.0);
+        assert_eq!(d.release().unwrap(), [pin("b")]);
     }
 
     #[test]

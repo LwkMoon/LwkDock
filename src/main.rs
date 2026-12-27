@@ -10,6 +10,7 @@ mod dock;
 mod edge;
 mod gfx;
 mod motion;
+mod peek;
 mod picture;
 mod prefs;
 mod settings;

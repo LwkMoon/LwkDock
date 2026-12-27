@@ -29,9 +29,10 @@ pub fn take(args: &[String]) -> Result<()> {
     let what = args.get(2).map(String::as_str).unwrap_or("rest");
     let gfx = Gfx::new()?;
     let screen = Screen::main();
-    if what == "settings" {
+    if what.starts_with("settings") {
         let to = Surface::memory(&gfx, (prefs::WIDTH * screen.scale) as u32, (prefs::HEIGHT * screen.scale) as u32)?;
-        prefs::paint(&gfx, &to, screen.scale, &s, &Default::default())?;
+        let state = prefs::State::on((what == "settings2") as usize);
+        prefs::paint(&gfx, &to, screen.scale, &s, &state)?;
         return picture::save_png(&to.read(&gfx)?, out);
     }
 
@@ -40,6 +41,7 @@ pub fn take(args: &[String]) -> Result<()> {
     let to = Surface::memory(&gfx, width as u32, m.height as u32)?;
     let mut dock = Dock::new(m);
     dock.gain = s.magnification;
+    dock.show_bin = s.bin;
     dock.slide.jump(0.0);
     // Only pinned apps: what else is open is nobody's business.
     let mut open = apps::windows(&mut HashMap::new());

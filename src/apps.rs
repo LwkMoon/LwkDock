@@ -309,6 +309,83 @@ pub fn shortcut(path: &str) -> Pin {
     pin
 }
 
+/// A file that was let go over the dock, if it can be opened from there.
+pub fn pin_of(path: &str) -> Option<Pin> {
+    let end = path.to_lowercase();
+    if end.ends_with(".lnk") {
+        return Some(shortcut(path));
+    }
+    let exe = end.ends_with(".exe");
+    if !exe && !Path::new(path).is_dir() {
+        return None;
+    }
+    let mut pin = Pin { path: path.into(), exe: if exe { path.into() } else { String::new() }, ..Default::default() };
+    pin.name = name_of(&pin);
+    Some(pin)
+}
+
+pub fn dropped_files(drop: WPARAM) -> Vec<String> {
+    unsafe {
+        let drop = HDROP(drop.0 as _);
+        let name = |i| {
+            let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+            let n = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+            String::from_utf16_lossy(&buf[..n])
+        };
+        let list = (0..DragQueryFileW(drop, u32::MAX, None)).map(name).collect();
+        DragFinish(drop);
+        list
+    }
+}
+
+pub const BIN: &str = "shell:RecycleBinFolder";
+
+pub fn bin_full() -> bool {
+    let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { SHQueryRecycleBinW(None, &mut info).is_ok() && info.i64NumItems > 0 }
+}
+
+/// Windows asks before it does it.
+pub fn empty_bin() {
+    std::thread::spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = SHEmptyRecycleBinW(None, None, 0);
+        CoUninitialize();
+    });
+}
+
+/// Moves files to the Recycle Bin. Windows asks first about those that would
+/// not fit in it and be gone for good.
+pub fn recycle(files: Vec<String>) {
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // Each name ends with a zero, and the list with another one.
+        let list: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain(Some(0))).chain(Some(0)).collect();
+        let mut what = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(list.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16,
+            ..Default::default()
+        };
+        if !files.is_empty() {
+            SHFileOperationW(&mut what);
+        }
+        CoUninitialize();
+    });
+}
+
+/// Sends `message` when something changes in the Recycle Bin.
+pub fn watch_bin(window: HWND, message: u32) -> u32 {
+    unsafe {
+        let Ok(id) = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) else { return 0 };
+        let entry = SHChangeNotifyEntry { pidl: id, fRecursive: true.into() };
+        let from = SHCNRF_ShellLevel | SHCNRF_InterruptLevel;
+        let watch = SHChangeNotifyRegister(window, from, SHCNE_ALLEVENTS.0 as i32, message, 1, &entry);
+        CoTaskMemFree(Some(id as _));
+        watch
+    }
+}
+
 /// Opens an app. On its own thread, as some take a while to answer.
 pub fn open(path: &str) {
     let path = HSTRING::from(path);

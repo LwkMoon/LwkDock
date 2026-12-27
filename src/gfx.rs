@@ -481,6 +481,16 @@ impl Canvas<'_> {
         unsafe { self.surface.context.DrawBitmap(bitmap, Some(&r.d2d()), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
     }
 
+    /// Makes a part see-through again.
+    pub fn hole(&self, r: Rect) {
+        unsafe {
+            let c = &self.surface.context;
+            c.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+            c.Clear(None);
+            c.PopAxisAlignedClip();
+        }
+    }
+
     pub fn moon(&self, x: f32, y: f32, r: f32, light: Color, deep: Color) {
         let Ok(b) = self.gradient(Vector2 { X: -0.7, Y: -0.9 }, Vector2 { X: 0.6, Y: 1.0 }, light, deep) else { return };
         unsafe {

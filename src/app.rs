@@ -10,6 +10,7 @@ use crate::apps::{self, Id, hwnd};
 use crate::dock::*;
 use crate::edge::{self, Zone};
 use crate::gfx::*;
+use crate::peek::{Hit, Peek, Place};
 use crate::picture::{self, Backdrop, Image, high, wide};
 use crate::prefs::{Action, Prefs};
 use crate::settings::{self, Hide, Settings};
@@ -26,12 +27,14 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 pub const VIEW_CLASS: PCWSTR = w!("LwkDock.View");
 const PAD_CLASS: PCWSTR = w!("LwkDock.Pad");
 const PREFS_CLASS: PCWSTR = w!("LwkDock.Settings");
+const PEEK_CLASS: PCWSTR = w!("LwkDock.Peek");
 
 pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
@@ -39,6 +42,8 @@ pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
 const WM_DONE: u32 = WM_APP + 3;
 /// The cursor came to the lower edge of the screen, or left it.
 const WM_EDGE: u32 = WM_APP + 4;
+/// Something changed in the Recycle Bin.
+const WM_BIN: u32 = WM_APP + 5;
 
 // Timers.
 const REFRESH: usize = 1;
@@ -47,6 +52,7 @@ const LEAVE: usize = 3;
 const WALLPAPER: usize = 4;
 const SAVE: usize = 5;
 const COVER: usize = 6;
+const PEEK: usize = 7;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -55,6 +61,8 @@ const REST_ON_EDGE: u32 = 250;
 const STAY: u32 = 450;
 /// ...and stays longer at first, as it takes a moment to reach it.
 const STAY_AT_FIRST: u32 = STAY + 1200;
+/// How long the cursor rests on an icon before its windows are shown.
+const REST_ON_ICON: u32 = 380;
 
 struct Msg {
     window: isize,
@@ -91,6 +99,9 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
             | WM_QUIT_DOCK
             | WM_DONE
             | WM_EDGE
+            | WM_BIN
+            | WM_DROPFILES
+            | WM_CAPTURECHANGED
     );
     if wanted {
         if pad && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
@@ -112,12 +123,12 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
     match msg {
         WM_MOUSEACTIVATE if pad => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
-        WM_CLOSE | WM_TIMER | WM_DPICHANGED => LRESULT(0),
+        WM_CLOSE | WM_TIMER | WM_DPICHANGED | WM_DROPFILES => LRESULT(0),
         _ => unsafe { DefWindowProcW(window, msg, w, l) },
     }
 }
 
-/// Marks the class of the pad.
+/// Marks the classes of the windows that take the mouse but never the keyboard.
 const PAD_EXTRA: i32 = 8;
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
@@ -166,11 +177,14 @@ pub fn icon_size(m: &Metrics, s: &Settings) -> i32 {
 enum Job {
     Icon(settings::Pin, i32),
     Wallpaper(RECT, RECT),
+    /// Looks whether there is something in the Recycle Bin.
+    Bin,
 }
 
 enum Done {
     Icon(String, Option<Image>, String),
     Wallpaper(Backdrop, RECT),
+    Bin(bool),
 }
 
 /// Icons and wallpapers take a while, so another thread loads them.
@@ -184,6 +198,7 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
         for job in inbox {
             let result = match job {
                 Job::Icon(pin, size) => Done::Icon(pin.path.clone(), picture::icon(&pin.path, size), apps::name_of(&pin)),
+                Job::Bin => Done::Bin(apps::bin_full()),
                 Job::Wallpaper(screen, strip) => Done::Wallpaper(picture::wallpaper(screen, strip), strip),
             };
             if outbox.send(result).is_err() {
@@ -230,6 +245,13 @@ struct App {
     /// The cursor called the dock back, or is on it.
     called: bool,
     on_pad: bool,
+    /// Where a mouse button went down, on the screen.
+    pressed_at: (i32, i32),
+    peek: Option<Peek>,
+    /// The app whose windows are to be shown, and whether the cursor is on them.
+    peek_at: Option<String>,
+    on_peek: bool,
+    bin_watch: u32,
     pad_at: RECT,
     dirty: bool,
     last: Option<Instant>,
@@ -240,7 +262,7 @@ pub fn run(show_settings: bool) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default();
-        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0)] {
+        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA)] {
             let c = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
                 hInstance: instance,
@@ -259,6 +281,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         let pad = make(quiet, PAD_CLASS)?;
         // Nearly invisible: windows that cannot be seen at all get no clicks.
         SetLayeredWindowAttributes(pad, COLORREF(0), 1, LWA_ALPHA)?;
+        DragAcceptFiles(pad, true);
         VIEW.set(view.0 as isize);
 
         let mut settings = settings::load();
@@ -296,6 +319,11 @@ pub fn run(show_settings: bool) -> Result<()> {
             shown: false,
             called: false,
             on_pad: false,
+            pressed_at: (0, 0),
+            peek: None,
+            peek_at: None,
+            on_peek: false,
+            bin_watch: 0,
             pad_at: RECT::default(),
             dirty: false,
             last: None,
@@ -312,6 +340,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         ] {
             app.hooks.push(SetWinEventHook(from, to, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
         }
+        app.bin_watch = apps::watch_bin(view, WM_BIN);
         app.fit_screen()?;
         app.refresh();
         if show_settings {
@@ -341,7 +370,8 @@ impl App {
         while !self.quit {
             // Nothing can be drawn before the wallpaper is there.
             let ready = self.wall.is_some();
-            let busy = ready && (self.dirty || self.dock.moving()) || self.prefs.as_ref().is_some_and(|p| p.dirty);
+            let peeking = self.peek.as_ref().is_some_and(Peek::busy);
+            let busy = ready && (self.dirty || self.dock.moving()) || peeking || self.prefs.as_ref().is_some_and(|p| p.dirty);
             unsafe {
                 // Sleeps here while nothing moves.
                 if !busy {
@@ -370,6 +400,13 @@ impl App {
             if self.wall.is_some() && (self.dirty || self.dock.moving()) {
                 self.frame();
             }
+            let theme = self.theme();
+            if let Some(p) = &mut self.peek
+                && p.busy()
+                && let Err(e) = p.draw(&self.gfx, theme, 1.0 / 60.0)
+            {
+                self.lost(e);
+            }
         }
     }
 
@@ -379,6 +416,8 @@ impl App {
                 let _ = UnhookWinEvent(h);
             }
             edge::watch(Vec::new());
+            self.peek = None;
+            let _ = SHChangeNotifyDeregister(self.bin_watch);
             self.surface = None;
             if let Some(p) = self.prefs.take() {
                 p.close();
@@ -446,6 +485,7 @@ impl App {
     fn lost(&mut self, e: Error) {
         log!("drawing: {e}");
         self.surface = None;
+        self.peek = None;
         (self.wall, self.photo) = (None, None);
         self.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
         if let Some(p) = &mut self.prefs {
@@ -516,6 +556,7 @@ impl App {
         }
         self.dock.slide.to = away as i32 as f32;
         if away {
+            (self.peek, self.peek_at, self.on_peek) = (None, None, false);
             // A hidden window is not told that the mouse left it.
             (self.on_pad, self.dock.hover.to, self.dock.pressed) = (false, 0.0, None);
         } else {
@@ -556,13 +597,13 @@ impl App {
     }
 
     fn mouse_at(&mut self, l: LPARAM) {
-        let x = (l.0 as i16 as i32 - self.strip().left) as f32;
+        let (at, strip) = (point(l), self.strip());
+        let (x, y) = ((at.0 - strip.left) as f32, (at.1 - strip.top) as f32);
         if !self.on_pad {
             self.on_pad = true;
-            let mut t =
-                TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.pad, dwHoverTime: 0 };
-            unsafe {
-                let _ = TrackMouseEvent(&mut t);
+            self.track(self.pad);
+            if self.settings.bin {
+                let _ = self.jobs.send(Job::Bin);
             }
         }
         if self.dock.hover.x < 0.02 {
@@ -575,20 +616,177 @@ impl App {
             self.dock.hover.to = 1.0;
         }
         self.dirty = true;
+
+        let far = (at.0 - self.pressed_at.0).abs().max((at.1 - self.pressed_at.1).abs()) as f32 > 6.0 * self.dock.m.s;
+        if let Some(i) = self.dock.pressed.filter(|i| far && self.dock.items[*i].kind == Kind::App) {
+            self.dock.grab(i);
+            self.close_peek();
+            unsafe { SetCapture(self.pad) };
+        }
+        if self.dock.drag.is_some() {
+            return self.dock.drag_to(x, y);
+        }
+        if self.dock.pressed.is_none() {
+            self.aim();
+        }
+    }
+
+    fn track(&self, window: HWND) {
+        let size = size_of::<TRACKMOUSEEVENT>() as u32;
+        let mut t = TRACKMOUSEEVENT { cbSize: size, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+        unsafe {
+            let _ = TrackMouseEvent(&mut t);
+        }
     }
 
     fn mouse_left(&mut self) {
+        if self.dock.drag.is_some() {
+            return;
+        }
         self.on_pad = false;
-        self.dock.hover.to = 0.0;
         self.dock.pressed = None;
+        // The cursor may be on its way to the windows above.
+        if self.peek.is_none() {
+            self.dock.hover.to = 0.0;
+        }
+        self.stop(PEEK);
+        self.peek_at = self.peek.as_ref().map(|p| p.of.clone());
         self.timer(LEAVE, STAY);
         self.dirty = true;
+    }
+
+    /// Lets go of the icon that was dragged.
+    fn drop_icon(&mut self) {
+        if let Some(pins) = self.dock.release() {
+            self.settings.pins = Some(pins);
+            settings::save(&self.settings);
+            self.refresh();
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = GetCursorPos(&mut p);
+            if !PtInRect(&self.pad_at, p).as_bool() {
+                self.mouse_left();
+            }
+        }
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------- the windows of one app
+
+    /// Looks which windows the cursor asks for.
+    fn aim(&mut self) {
+        let item = self.dock.pointed().map(|i| &self.dock.items[i]);
+        let wanted = item.filter(|i| self.settings.previews && !i.windows.is_empty()).map(|i| i.pin.path.clone());
+        if wanted != self.peek_at {
+            self.peek_at = wanted;
+            self.timer(PEEK, if self.peek.is_some() { 90 } else { REST_ON_ICON });
+        }
+    }
+
+    fn show_peek(&mut self) {
+        let old = self.peek.take();
+        let first = old.is_none();
+        let i = self.peek_at.as_ref().and_then(|p| self.dock.items.iter().position(|i| i.kind == Kind::App && i.pin.path == *p));
+        if let Some(i) = i.filter(|_| !self.hidden() && self.dock.drag.is_none()) {
+            let (item, m, strip) = (&self.dock.items[i], self.dock.m, self.strip());
+            let grown = m.margin + m.under + m.icon * (1.0 + self.settings.magnification);
+            let place = Place {
+                x: strip.left + self.dock.spot(i).cx() as i32,
+                bottom: strip.bottom - (grown.max(m.bar + m.margin) + 5.0 * m.s) as i32,
+                work: self.screen.work,
+                s: m.s,
+            };
+            let window = (PEEK_CLASS, self.instance);
+            match Peek::new(&self.gfx, window, &item.pin.path, &item.windows, item.bitmap.clone(), &place, first) {
+                Ok(p) => self.peek = Some(p),
+                Err(e) => log!("windows of an app: {e}"),
+            }
+        }
+        // The old one only goes when the new one is there, so nothing flickers.
+        if let (Some(new), Some(_)) = (&mut self.peek, &old) {
+            let theme = theme::get(&self.settings.theme);
+            let _ = new.draw(&self.gfx, theme, 1.0 / 60.0);
+        }
+        drop(old);
+        self.on_peek = false;
+        self.dock.quiet = self.peek.is_some();
+        self.dirty = true;
+    }
+
+    /// Until the cursor points at another icon.
+    fn close_peek(&mut self) {
+        self.stop(PEEK);
+        self.peek = None;
+        (self.on_peek, self.dock.quiet) = (false, false);
+    }
+
+    fn handle_peek(&mut self, m: Msg) {
+        let Some(p) = &mut self.peek else { return };
+        let (window, at) = (p.window, point(m.l));
+        match m.msg {
+            WM_MOUSEMOVE => {
+                p.point(Some(at));
+                if !std::mem::replace(&mut self.on_peek, true) {
+                    self.track(window);
+                }
+                self.stop(LEAVE);
+                self.stop(PEEK);
+                self.dock.hover.to = 1.0;
+            }
+            WM_MOUSELEAVE => {
+                p.point(None);
+                self.on_peek = false;
+                self.timer(LEAVE, STAY);
+            }
+            WM_LBUTTONUP | WM_MBUTTONUP => match p.hit(at.0, at.1) {
+                Some(Hit::Show(w)) if m.msg == WM_LBUTTONUP => {
+                    apps::show(w);
+                    self.close_peek();
+                    self.dock.hover.to = 0.0;
+                    self.timer(LEAVE, STAY);
+                }
+                Some(Hit::Show(w) | Hit::Close(w)) => apps::close(w),
+                None => {}
+            },
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Files were let go over the dock.
+    fn dropped(&mut self, files: Vec<String>) {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        self.dock.cursor.to = (p.x - self.strip().left) as f32;
+        let at = self.dock.pointed();
+        if at.is_some_and(|i| self.dock.items[i].kind == Kind::Bin) {
+            return apps::recycle(files);
+        }
+        let before = at.unwrap_or(self.dock.items.len());
+        let place = self.dock.items[..before].iter().filter(|i| i.kind == Kind::App && i.pinned).count();
+        let pins = self.settings.pins.get_or_insert_default();
+        for pin in files.iter().filter_map(|f| apps::pin_of(f)) {
+            if !pins.iter().any(|p| p.path.eq_ignore_ascii_case(&pin.path)) {
+                pins.insert(place.min(pins.len()), pin);
+            }
+        }
+        settings::save(&self.settings);
+        self.refresh();
     }
 
     // ---------------------------------------------------------------- the apps
 
     /// Looks at all windows again.
     fn refresh(&mut self) {
+        if self.dock.drag.is_some() {
+            // Not now: the row would change under the cursor.
+            return self.timer(REFRESH, 200);
+        }
+        self.dock.show_bin = self.settings.bin;
         let open = apps::windows(&mut self.known);
         let pins = self.settings.pins.clone().unwrap_or_default();
         let size = icon_size(&self.dock.m, &self.settings);
@@ -600,7 +798,16 @@ impl App {
             let _ = self.jobs.send(Job::Icon(pin, size));
         }
         self.dock.layout();
-
+        if let Some(p) = &self.peek {
+            let now = self.dock.items.iter().find(|i| i.pin.path == p.of).map(|i| i.windows.clone()).unwrap_or_default();
+            let (mut a, mut b) = (now.clone(), p.windows());
+            a.sort();
+            b.sort();
+            if a != b {
+                self.peek_at = (!now.is_empty()).then(|| p.of.clone());
+                self.show_peek();
+            }
+        }
         self.check_cover();
     }
 
@@ -638,8 +845,10 @@ impl App {
         // The order of the windows may be a moment old.
         let open = apps::windows(&mut self.known);
         let item = &self.dock.items[i];
-        if item.kind == Kind::Moon {
-            return press_windows_key();
+        match item.kind {
+            Kind::Moon => return press_windows_key(),
+            Kind::Bin => return apps::open(apps::BIN),
+            _ => {}
         }
         let mine: Vec<isize> = open.iter().map(|w| w.hwnd).filter(|w| item.windows.contains(w)).collect();
         let front = unsafe { GetForegroundWindow() }.0 as isize;
@@ -663,7 +872,10 @@ impl App {
         const CLOSE: usize = 3;
         const SETTINGS: usize = 4;
         const QUIT: usize = 5;
+        const EMPTY: usize = 6;
         const WINDOW: usize = 100;
+        self.close_peek();
+        let bin = i.is_some_and(|i| self.dock.items[i].kind == Kind::Bin);
         let item = i.map(|i| &self.dock.items[i]).filter(|i| i.kind == Kind::App);
         let chosen = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -689,6 +901,11 @@ impl App {
                     line();
                     add(CLOSE, if item.windows.len() == 1 { "Close" } else { "Close all windows" });
                 }
+            } else if bin {
+                add(OPEN, "Open");
+                if self.dock.bin_full {
+                    add(EMPTY, "Empty Recycle Bin...");
+                }
             } else {
                 add(SETTINGS, "LwkDock settings");
                 line();
@@ -713,6 +930,8 @@ impl App {
         match (chosen, i) {
             (SETTINGS, _) => self.open_settings(),
             (QUIT, _) => self.quit = true,
+            (OPEN, _) if bin => apps::open(apps::BIN),
+            (EMPTY, _) => apps::empty_bin(),
             (OPEN, Some(i)) => self.open(i),
             (KEEP, Some(i)) => self.keep(i),
             (CLOSE, Some(i)) => self.dock.items[i].windows.iter().for_each(|w| apps::close(*w)),
@@ -759,18 +978,28 @@ impl App {
         if self.prefs.as_ref().is_some_and(|p| p.window == window) {
             return self.handle_prefs(m);
         }
+        if self.peek.as_ref().is_some_and(|p| p.window == window) {
+            return self.handle_peek(m);
+        }
         match m.msg {
             WM_MOUSEMOVE => self.mouse_at(m.l),
             WM_MOUSELEAVE => self.mouse_left(),
             WM_LBUTTONDOWN if !self.hidden() => {
                 self.mouse_at(m.l);
+                self.pressed_at = point(m.l);
                 self.dock.pressed = self.dock.pointed();
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED if self.dock.drag.is_some() => self.drop_icon(),
+            WM_DROPFILES => {
+                let files = apps::dropped_files(m.w);
+                self.dropped(files);
             }
             WM_LBUTTONUP => {
                 self.dirty = true;
                 if let Some(i) = self.dock.pressed.take()
                     && self.dock.pointed() == Some(i)
                 {
+                    self.close_peek();
                     self.click(i);
                 }
             }
@@ -800,15 +1029,21 @@ impl App {
                         // Goes away again if the cursor never comes to it.
                         self.timer(LEAVE, STAY_AT_FIRST);
                     }
-                    LEAVE if !self.on_pad => {
+                    PEEK if !self.on_peek => self.show_peek(),
+                    LEAVE if !self.on_pad && !self.on_peek => {
                         let mut p = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut p);
                         }
-                        if self.zone().has(p) {
+                        // Also while a file is dragged there: then no message
+                        // tells that the cursor is on the dock.
+                        let there = !self.hidden() && unsafe { PtInRect(&self.pad_at, p).as_bool() };
+                        if there || self.zone().has(p) {
                             self.timer(LEAVE, STAY);
                         } else {
                             self.called = false;
+                            self.close_peek();
+                            (self.peek_at, self.dock.hover.to) = (None, 0.0);
                             self.check_cover();
                         }
                     }
@@ -822,6 +1057,9 @@ impl App {
             WM_DONE => self.collect(),
             WM_EDGE if m.w.0 > 0 && self.hidden() => self.timer(DWELL, REST_ON_EDGE),
             WM_EDGE => self.stop(DWELL),
+            WM_BIN if self.settings.bin => {
+                let _ = self.jobs.send(Job::Bin);
+            }
             WM_SETTINGS => self.open_settings(),
             WM_QUIT_DOCK => self.quit = true,
             WM_SETTINGCHANGE if window == self.view => {
@@ -859,7 +1097,7 @@ impl App {
                 if let Err(e) = self.fit_screen() {
                     self.lost(e);
                 }
-                if icon_size(&self.dock.m, &self.settings) != self.icon_px {
+                if icon_size(&self.dock.m, &self.settings) != self.icon_px || self.dock.show_bin != self.settings.bin {
                     self.refresh();
                 }
                 self.show_or_hide();
@@ -888,10 +1126,16 @@ impl App {
                     Err(e) => log!("wallpaper: {e}"),
                 },
                 Done::Wallpaper(..) => {}
+                Done::Bin(full) => self.dock.bin_full = full,
             }
             self.dirty = true;
         }
     }
+}
+
+/// The place in a mouse message, on the screen.
+fn point(l: LPARAM) -> (i32, i32) {
+    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
 
 /// Whether animations are switched off in Windows.

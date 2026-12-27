@@ -12,10 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 pub const WIDTH: f32 = 540.0;
-pub const HEIGHT: f32 = 626.0;
+pub const HEIGHT: f32 = 602.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
+    Page(usize),
     Theme(usize),
     Icons(Size),
     Magnify,
@@ -23,12 +24,16 @@ pub enum Control {
     When(Hide),
     Labels,
     Tiles,
+    Previews,
+    Bin,
     Autostart,
     Quit,
 }
 use Control::*;
 
-const ALL: [Control; 14] = [
+const LOOK: [Control; 12] = [
+    Page(0),
+    Page(1),
     Theme(0),
     Theme(1),
     Icons(Size::Small),
@@ -36,20 +41,25 @@ const ALL: [Control; 14] = [
     Icons(Size::Large),
     Magnify,
     Glass,
-    When(Hide::Smart),
-    When(Hide::Never),
-    When(Hide::Always),
     Labels,
     Tiles,
-    Autostart,
     Quit,
 ];
+const DOCK: [Control; 9] = [Page(0), Page(1), When(Hide::Smart), When(Hide::Never), When(Hide::Always), Previews, Bin, Autostart, Quit];
+
+fn all(page: usize) -> &'static [Control] {
+    if page == 0 { &LOOK } else { &DOCK }
+}
+
+/// The rows with a switch: where the card is, and what is in it.
+const LOOK_SWITCHES: (f32, &[Control]) = (388.0, &[Labels, Tiles]);
+const DOCK_SWITCHES: (f32, &[Control]) = (THEMES_TOP + ROW, &[Previews, Bin, Autostart]);
 
 const LEFT: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * LEFT;
 const THEMES_TOP: f32 = 88.0;
 const SLIDERS_TOP: f32 = 240.0;
-const REST_TOP: f32 = 388.0;
+const HIDE_TOP: f32 = THEMES_TOP;
 const ROW: f32 = 44.0;
 
 /// One of three buttons next to each other, in the row at `top`.
@@ -61,15 +71,17 @@ fn choice(top: f32, i: i32) -> Rect {
 fn area(c: Control) -> Rect {
     let row = |top: f32, i: f32| Rect::new(LEFT, top + i * ROW, INNER, ROW);
     match c {
+        Page(i) => Rect::new(WIDTH - LEFT - 180.0 + i as f32 * 90.0, 28.0, 90.0, 32.0),
         Theme(i) => Rect::new(LEFT + i as f32 * 256.0, THEMES_TOP, 236.0, 134.0),
         Icons(i) => choice(SLIDERS_TOP, i as i32),
         Magnify => row(SLIDERS_TOP, 1.0),
         Glass => row(SLIDERS_TOP, 2.0),
-        When(h) => choice(REST_TOP, h as i32),
-        Labels => row(REST_TOP, 1.0),
-        Tiles => row(REST_TOP, 2.0),
-        Autostart => row(REST_TOP, 3.0),
-        Quit => Rect::new(LEFT, 580.0, 116.0, 32.0),
+        When(h) => choice(HIDE_TOP, h as i32),
+        Quit => Rect::new(LEFT, HEIGHT - 48.0, 116.0, 32.0),
+        switch => {
+            let card = [LOOK_SWITCHES, DOCK_SWITCHES].into_iter().find(|c| c.1.contains(&switch)).unwrap_or(DOCK_SWITCHES);
+            row(card.0, card.1.iter().position(|c| *c == switch).unwrap_or(0) as f32)
+        }
     }
 }
 
@@ -87,11 +99,18 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct State {
+    page: usize,
     hover: Option<Control>,
     drag: Option<Control>,
     pressed: Option<Control>,
     focus: Option<Control>,
     autostart: bool,
+}
+
+impl State {
+    pub fn on(page: usize) -> Self {
+        Self { page, ..Default::default() }
+    }
 }
 
 pub struct Prefs {
@@ -172,7 +191,7 @@ impl Prefs {
 
     pub fn message(&mut self, msg: u32, w: WPARAM, l: LPARAM, settings: &mut Settings) -> Action {
         let (x, y) = ((l.0 as i16) as f32 / self.s, ((l.0 >> 16) as i16) as f32 / self.s);
-        let under = ALL.into_iter().find(|c| area(*c).has(x, y));
+        let under = all(self.state.page).iter().copied().find(|c| area(*c).has(x, y));
         match msg {
             WM_MOUSEMOVE => {
                 if let Some(c) = self.state.drag {
@@ -235,11 +254,17 @@ impl Prefs {
     fn press(&mut self, c: Control, settings: &mut Settings) -> Action {
         self.dirty = true;
         match c {
+            Page(i) => {
+                self.state.page = i;
+                return Action::Nothing;
+            }
             Theme(i) => settings.theme = THEMES[i].id.into(),
             Icons(i) => settings.size = i,
             When(h) => settings.hide = h,
             Labels => settings.labels = !settings.labels,
             Tiles => settings.tiles = !settings.tiles,
+            Previews => settings.previews = !settings.previews,
+            Bin => settings.bin = !settings.bin,
             Autostart => {
                 autostart::set_enabled(!self.state.autostart);
                 self.state.autostart = autostart::is_enabled();
@@ -253,8 +278,9 @@ impl Prefs {
 
     fn key(&mut self, key: VIRTUAL_KEY, settings: &mut Settings) -> Action {
         self.dirty = true;
-        let at = self.state.focus.and_then(|f| ALL.iter().position(|c| *c == f));
-        let n = ALL.len();
+        let list = all(self.state.page);
+        let at = self.state.focus.and_then(|f| list.iter().position(|c| *c == f));
+        let n = list.len();
         match key {
             VK_TAB => {
                 let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -264,7 +290,7 @@ impl Prefs {
                     Some(i) if back => (i + n - 1) % n,
                     Some(i) => (i + 1) % n,
                 };
-                self.state.focus = Some(ALL[next]);
+                self.state.focus = Some(list[next]);
             }
             VK_ESCAPE => unsafe {
                 let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -293,6 +319,8 @@ fn title(c: Control) -> (&'static str, &'static str) {
         Glass => ("Glass", ""),
         Labels => ("App names", "Shown above the icon you point at"),
         Tiles => ("Icon tiles", "Gives all icons the same shape"),
+        Previews => ("Window previews", "Live, above the icon you rest on"),
+        Bin => ("Recycle Bin", "At the end of the dock"),
         Autostart => ("Start with Windows", ""),
         _ => ("", ""),
     }
@@ -310,75 +338,94 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
         text("LwkDock", Rect::new(72.0, 20.0, 300.0, 28.0), 20.0, true, Align::Left, t.text);
         text("Changes show on the dock right away.", Rect::new(72.0, 46.0, 400.0, 20.0), 12.5, false, Align::Left, t.dim);
 
-        for (i, theme) in THEMES.iter().enumerate() {
-            let r = area(Theme(i));
-            let chosen = std::ptr::eq(theme, t);
-            c.fill(px(r), 12.0 * s, t.card);
-            sample(c, px(Rect::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, 88.0)), s, theme);
-            text(theme.name, Rect::new(r.x + 14.0, r.y + 98.0, 160.0, 32.0), 13.5, true, Align::Left, t.text);
-            let hovered = state.hover == Some(Theme(i));
-            let line = if chosen {
-                t.accent
-            } else if hovered {
-                t.dim
-            } else {
-                t.line
-            };
-            c.outline(px(r), 12.0 * s, if chosen { 2.0 * s } else { hair }, line);
-            let (x, y) = ((r.right() - 22.0) * s, (r.y + 114.0) * s);
-            if chosen {
-                c.dot(x, y, 8.0 * s, t.accent);
-                c.dot(x, y, 3.0 * s, t.on_accent);
-            } else {
-                c.dot(x, y, 8.0 * s, t.line);
-                c.dot(x, y, 8.0 * s - hair, t.card);
+        for (i, name) in ["Look", "Dock"].into_iter().enumerate() {
+            let (r, on) = (area(Page(i)), state.page == i);
+            if on || state.hover == Some(Page(i)) {
+                c.fill(px(r.grow(-2.0)), 8.0 * s, if on { t.card } else { t.page });
             }
+            if on {
+                c.outline(px(r.grow(-2.0)), 8.0 * s, hair, t.accent);
+            }
+            text(name, r, 13.0, on, Align::Center, if on || state.hover == Some(Page(i)) { t.text } else { t.dim });
         }
-
-        for (top, rows) in [(SLIDERS_TOP, 3.0), (REST_TOP, 4.0)] {
-            let card = px(Rect::new(LEFT, top, INNER, rows * ROW));
+        let card = |top: f32, rows: usize| {
+            let card = px(Rect::new(LEFT, top, INNER, rows as f32 * ROW));
             c.fill(card, 12.0 * s, t.card);
             c.outline(card, 12.0 * s, hair, t.line);
-            for i in 1..rows as usize {
+            for i in 1..rows {
                 c.fill(px(Rect::new(LEFT + 14.0, top + i as f32 * ROW, INNER - 28.0, 0.0)).grow_down(hair), 0.0, t.line);
             }
-        }
-
-        for control in [Magnify, Glass] {
-            let (r, (v, shown)) = (area(control), value(control, settings));
-            text(title(control).0, Rect::new(r.x + 14.0, r.y, 150.0, r.h), 13.5, false, Align::Left, t.text);
-            text(&shown, Rect::new(r.right() - 74.0, r.y, 60.0, r.h), 12.5, false, Align::Right, t.dim);
-            let bar = track(control);
-            c.fill(px(bar), 2.0 * s, t.line);
-            c.fill(px(Rect::new(bar.x, bar.y, bar.w * v, bar.h)), 2.0 * s, t.accent);
-            let (x, y) = ((bar.x + bar.w * v) * s, bar.cy() * s);
-            let big = state.hover == Some(control) || state.drag == Some(control);
-            c.dot(x, y, if big { 9.0 } else { 8.0 } * s, t.accent);
-            c.dot(x, y, 3.0 * s, t.on_accent);
-        }
-
+        };
         let sizes = [(Size::Small, "Small"), (Size::Medium, "Medium"), (Size::Large, "Large")];
         let hides = [(Hide::Smart, "When covered"), (Hide::Never, "Never"), (Hide::Always, "Always")];
-        let rows = [
-            ("Size", SLIDERS_TOP, sizes.map(|(i, name)| (Icons(i), name, settings.size == i))),
-            ("Hide the dock", REST_TOP, hides.map(|(h, name)| (When(h), name, settings.hide == h))),
-        ];
-        for (name, top, choices) in rows {
-            text(name, Rect::new(LEFT + 14.0, top, 160.0, ROW), 13.5, false, Align::Left, t.text);
-            let first = area(choices[0].0);
-            c.fill(px(Rect::new(first.x, first.y, 288.0, first.h)), 8.0 * s, t.page);
-            for (control, name, on) in choices {
-                let r = area(control);
-                if on {
-                    c.fill(px(r.grow(-2.0)), 6.0 * s, t.accent);
-                } else if state.hover == Some(control) {
-                    c.fill(px(r.grow(-2.0)), 6.0 * s, t.line);
+        let (name, top, choices, switches) = if state.page == 0 {
+            card(SLIDERS_TOP, 3);
+            card(LOOK_SWITCHES.0, LOOK_SWITCHES.1.len());
+            ("Size", SLIDERS_TOP, sizes.map(|(i, name)| (Icons(i), name, settings.size == i)), LOOK_SWITCHES.1)
+        } else {
+            card(HIDE_TOP, 1 + DOCK_SWITCHES.1.len());
+            ("Hide the dock", HIDE_TOP, hides.map(|(h, name)| (When(h), name, settings.hide == h)), DOCK_SWITCHES.1)
+        };
+        if state.page == 0 {
+            for (i, theme) in THEMES.iter().enumerate() {
+                let r = area(Theme(i));
+                let chosen = std::ptr::eq(theme, t);
+                c.fill(px(r), 12.0 * s, t.card);
+                sample(c, px(Rect::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, 88.0)), s, theme);
+                text(theme.name, Rect::new(r.x + 14.0, r.y + 98.0, 160.0, 32.0), 13.5, true, Align::Left, t.text);
+                let hovered = state.hover == Some(Theme(i));
+                let line = if chosen {
+                    t.accent
+                } else if hovered {
+                    t.dim
+                } else {
+                    t.line
+                };
+                c.outline(px(r), 12.0 * s, if chosen { 2.0 * s } else { hair }, line);
+                let (x, y) = ((r.right() - 22.0) * s, (r.y + 114.0) * s);
+                if chosen {
+                    c.dot(x, y, 8.0 * s, t.accent);
+                    c.dot(x, y, 3.0 * s, t.on_accent);
+                } else {
+                    c.dot(x, y, 8.0 * s, t.line);
+                    c.dot(x, y, 8.0 * s - hair, t.card);
                 }
-                text(name, r, 12.5, on, Align::Center, if on { t.on_accent } else { t.text });
+            }
+
+            for control in [Magnify, Glass] {
+                let (r, (v, shown)) = (area(control), value(control, settings));
+                text(title(control).0, Rect::new(r.x + 14.0, r.y, 150.0, r.h), 13.5, false, Align::Left, t.text);
+                text(&shown, Rect::new(r.right() - 74.0, r.y, 60.0, r.h), 12.5, false, Align::Right, t.dim);
+                let bar = track(control);
+                c.fill(px(bar), 2.0 * s, t.line);
+                c.fill(px(Rect::new(bar.x, bar.y, bar.w * v, bar.h)), 2.0 * s, t.accent);
+                let (x, y) = ((bar.x + bar.w * v) * s, bar.cy() * s);
+                let big = state.hover == Some(control) || state.drag == Some(control);
+                c.dot(x, y, if big { 9.0 } else { 8.0 } * s, t.accent);
+                c.dot(x, y, 3.0 * s, t.on_accent);
             }
         }
+        text(name, Rect::new(LEFT + 14.0, top, 160.0, ROW), 13.5, false, Align::Left, t.text);
+        let first = area(choices[0].0);
+        c.fill(px(Rect::new(first.x, first.y, 288.0, first.h)), 8.0 * s, t.page);
+        for (control, name, on) in choices {
+            let r = area(control);
+            if on {
+                c.fill(px(r.grow(-2.0)), 6.0 * s, t.accent);
+            } else if state.hover == Some(control) {
+                c.fill(px(r.grow(-2.0)), 6.0 * s, t.line);
+            }
+            text(name, r, 12.5, on, Align::Center, if on { t.on_accent } else { t.text });
+        }
 
-        for (control, on) in [(Labels, settings.labels), (Tiles, settings.tiles), (Autostart, state.autostart)] {
+        for &control in switches {
+            let on = match control {
+                Labels => settings.labels,
+                Tiles => settings.tiles,
+                Previews => settings.previews,
+                Bin => settings.bin,
+                _ => state.autostart,
+            };
             let (r, (name, hint)) = (area(control), title(control));
             text(name, Rect::new(r.x + 14.0, r.y, 150.0, r.h), 13.5, false, Align::Left, t.text);
             text(hint, Rect::new(r.x + 170.0, r.y, 240.0, r.h), 12.5, false, Align::Left, t.dim);
@@ -444,10 +491,10 @@ mod tests {
 
     #[test]
     fn controls_do_not_overlap_and_fit() {
-        for (i, a) in ALL.iter().enumerate() {
-            let r = area(*a);
+        for (list, i) in [&LOOK[..], &DOCK].into_iter().flat_map(|l| (0..l.len()).map(move |i| (l, i))) {
+            let (a, r) = (&list[i], area(list[i]));
             assert!(r.x >= 0.0 && r.right() <= WIDTH && r.bottom() <= HEIGHT, "{a:?}");
-            for b in &ALL[i + 1..] {
+            for b in &list[i + 1..] {
                 let o = area(*b);
                 let apart = r.right() <= o.x || o.right() <= r.x || r.bottom() <= o.y || o.bottom() <= r.y;
                 assert!(apart, "{a:?} {b:?}");
