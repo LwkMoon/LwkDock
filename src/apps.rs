@@ -226,12 +226,12 @@ fn exe_of(w: HWND) -> Option<String> {
 }
 
 fn app_id_of(w: HWND) -> Option<String> {
-    unsafe { text(&SHGetPropertyStoreForWindow(w).ok()?) }
+    text(&unsafe { SHGetPropertyStoreForWindow(w) }.ok()?, &PKEY_AppUserModel_ID)
 }
 
-unsafe fn text(store: &IPropertyStore) -> Option<String> {
+pub fn text(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
-        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let value = store.GetValue(key).ok()?;
         let s = take(windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&value).ok()?);
         (!s.is_empty()).then_some(s)
     }
@@ -310,7 +310,7 @@ pub fn shortcut(path: &str) -> Pin {
         if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
             pin.exe = String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string();
         }
-        pin.app_id = text(&link.cast()?).unwrap_or_default();
+        pin.app_id = text(&link.cast()?, &PKEY_AppUserModel_ID).unwrap_or_default();
         Result::Ok(())
     };
     if let Err(e) = read() {
@@ -438,6 +438,12 @@ pub fn open(path: &str) {
         }
         CoUninitialize();
     });
+}
+
+/// Starts a program with something to open. Only for threads that may wait.
+pub fn start(exe: &str, with: &str, dir: &str) -> Result<()> {
+    let r = unsafe { ShellExecuteW(None, None, &HSTRING::from(exe), &HSTRING::from(with), &HSTRING::from(dir), SW_SHOWNORMAL) };
+    if r.0 as isize > 32 { Ok(()) } else { Err(Error::from_thread()) }
 }
 
 pub fn show(w: isize) {

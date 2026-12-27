@@ -59,7 +59,7 @@ impl App {
         let Some(f) = &mut self.here.fan else { return Ok(()) };
         if f.sheet.gone() {
             self.here.fan = None;
-            self.here.dock.quiet = self.here.launch.is_some();
+            self.here.dock.quiet = self.here.crowned();
             self.here.dirty = true;
         } else if f.busy() {
             let dt = if animations_off() { 10.0 } else { 1.0 / 60.0 };

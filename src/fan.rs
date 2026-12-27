@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 /// So many files at most.
-pub const MOST: usize = 10;
+pub const MOST: usize = 6;
 
 // In units of 1/96 inch.
 const STEP: f32 = 50.0;
@@ -22,7 +22,7 @@ const ICON: f32 = 40.0;
 /// From the dock to the middle of the lowest file.
 const FIRST: f32 = 32.0;
 /// How far the uppermost one leans to the side.
-const BEND: f32 = 58.0;
+const BEND: f32 = 34.0;
 /// The widest name, and its distance from the icon.
 const WORDS: f32 = 250.0;
 const GAP: f32 = 8.0;
@@ -194,7 +194,7 @@ impl State {
 }
 
 /// Leaves something out in the middle of a long name, so that its end stays.
-fn short(name: &str, most: f32, wide: impl Fn(&str) -> f32) -> String {
+pub fn short(name: &str, most: f32, wide: impl Fn(&str) -> f32) -> String {
     if wide(name) <= most {
         return name.into();
     }
@@ -414,7 +414,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(place(683).most(), 10);
+        assert_eq!(place(683).most(), 6);
         assert_eq!(Place { bottom: 300, ..place(683) }.most(), 3);
         assert_eq!(Place { bottom: 60, ..place(683) }.most(), 1);
     }

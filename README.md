@@ -48,8 +48,20 @@ Drop a folder on the dock, for example Downloads. A click on it fans out what is
 - Click a file to open it, or drag it out to another window, which gets a copy.
 - Photos and videos show a small picture of what is in them.
 - The button at the end opens the whole folder, in whatever Windows opens folders with. A middle click on the folder in the dock does the same right away.
-- Up to ten files, fewer on a low screen. Hidden files and unfinished downloads are left out.
+- The six newest, fewer on a low screen. Hidden files and unfinished downloads are left out.
 - The arrow keys and Enter work too. Another click or Escape closes it, and it goes away by itself a second after the cursor left it.
+
+## The menu of an app
+
+Right-click an app in the dock to jump back into what you did with it.
+
+![The menu of an app](docs/menu.png)
+
+- Its open windows, then the last five files you opened with it. A file opens in that app, not in the usual one for its kind.
+- For editors like VS Code, up to three of the five are the project folders used last.
+- Browsers also get "New private window".
+- The files come from the lists that Windows keeps itself. If an app shows none, it does not tell Windows about them, or recent items are switched off in the Windows settings.
+- The arrow keys and Enter work too, and Escape closes it.
 
 ## The control centre
 
@@ -87,7 +99,7 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 | Rest on an app | Its windows as live pictures: click one to show it, or its cross to close it |
 | Drag an app | Moves it. Pull it up and off the dock to remove it, or drag an open app over the line to keep it. |
 | Drop a file | Apps, shortcuts and folders are added. On the Recycle Bin, files are thrown away. |
-| Right-click an app | Its windows, new window, keep in or remove from the dock, close |
+| Right-click an app | Its windows, the files you opened with it last, new window, keep in or remove from the dock, close |
 | Click the moon, or tap the Windows key | The launcher. Another tap closes it. |
 | Windows key and 1 to 9 | The app at that place in the dock, just like a click on it. 0 is the tenth. |
 | Windows key, Shift and a number | New window of that app |

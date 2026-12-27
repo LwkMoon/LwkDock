@@ -1,4 +1,4 @@
-//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | center | fan | rest] [key=value ...]`
+//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | center | fan | menu | rest] [key=value ...]`
 //! draws the dock into a picture, without showing anything on the screen.
 
 use crate::app::{Screen, icon_size};
@@ -6,7 +6,7 @@ use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
 use crate::settings::{self, Settings, Size};
 use crate::status::{Network, Status};
-use crate::{apps, bar, center, fan, files, find, launch, picture, prefs, system, theme, tray};
+use crate::{apps, bar, center, fan, files, find, launch, menu, picture, prefs, recent, system, theme, tray};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::core::Result;
@@ -101,6 +101,39 @@ pub fn take(args: &[String]) -> Result<()> {
         let back = picture::wallpaper(screen.all, at);
         let scene = gfx.scene(&back.sharp, &back.soft)?;
         center::paint(&gfx, &to, screen.scale, &scene, (theme::get(&s.theme), s.glass), &state)?;
+        let mut all = back.sharp;
+        picture::over(&mut all, &to.read(&gfx)?, 0, 0);
+        return picture::save_png(&all, out);
+    }
+
+    if what == "menu" {
+        use menu::{Do, entry};
+        let files: Vec<_> = ["To do.txt", "Budget.txt", "Guitar chords.txt", "Letter to the moon.txt", "Recipes.txt"].map(|n| file(n, 1)).into();
+        let mut groups = vec![
+            vec![entry("To do.txt - Notepad", Do::Show(0))],
+            files.iter().map(|f| entry(&f.name, Do::File(f.clone()))).collect(),
+            vec![entry("New window", Do::Open), entry("Remove from dock", Do::Keep), entry("Close", Do::CloseAll)],
+        ];
+        // `real=2` is the third pin. Only for whoever builds this.
+        let real = args.iter().find_map(|a| a.strip_prefix("real=")?.parse::<usize>().ok());
+        let mut all = files.clone();
+        if let Some(pin) = real.and_then(|i| pins.get(i)) {
+            let found = recent::of(pin);
+            all = found.files.clone();
+            groups[0][0].words = "A window".into();
+            groups[1] = found.folders.into_iter().map(|l| entry(&l.title.clone(), Do::Folder(l))).collect();
+            groups[1].extend(recent::words(&found.files).iter().zip(found.files).map(|(w, f)| entry(w, Do::File(f))));
+            groups[2].splice(1..1, found.private.map(|l| entry("New private window", Do::Private(l))));
+        }
+        let place = menu::Place { x: (screen.all.left + screen.all.right) / 2, bottom: screen.work.bottom - 60, work: screen.work, s: screen.scale };
+        let (mut state, at) = menu::State::new(groups, &place, |t| gfx.text_width(t, 13.0 * place.s, false) / place.s);
+        state.marked = Some(2);
+        let to = Surface::memory(&gfx, picture::wide(&at) as u32, picture::high(&at) as u32)?;
+        let mut shelf = launch::Shelf::default();
+        file_icons(&all, &mut shelf, &to, (launch::ICON * screen.scale) as i32);
+        let back = picture::wallpaper(screen.all, at);
+        let scene = gfx.scene(&back.sharp, &back.soft)?;
+        menu::paint(&gfx, &to, screen.scale, &scene, (theme::get(&s.theme), s.glass), &state, &shelf)?;
         let mut all = back.sharp;
         picture::over(&mut all, &to.read(&gfx)?, 0, 0);
         return picture::save_png(&all, out);

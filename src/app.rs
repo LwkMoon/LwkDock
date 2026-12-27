@@ -17,6 +17,7 @@ use crate::find::{self, Used};
 use crate::gfx::*;
 use crate::launch::{self, Launcher, Shelf};
 use crate::live::Live;
+use crate::menu::Menu;
 use crate::peek::{Hit, Peek, Place};
 use crate::picture::{self, Backdrop, Image, high, wide};
 use crate::prefs::{Action, Prefs};
@@ -24,7 +25,7 @@ use crate::settings::{self, Hide, Settings};
 use crate::status::{Sound, Status};
 use crate::theme::{self, Theme};
 use crate::winkey::Said;
-use crate::{status, system, taskbar, tray, winkey};
+use crate::{recent, status, system, taskbar, tray, winkey};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant};
 mod center;
 mod fan;
 mod keys;
+mod menu;
 mod start;
 mod top;
 use windows::Win32::Foundation::*;
@@ -55,6 +57,7 @@ const BAR_CLASS: PCWSTR = w!("LwkDock.Bar");
 const LAUNCH_CLASS: PCWSTR = w!("LwkDock.Launcher");
 const CENTER_CLASS: PCWSTR = w!("LwkDock.Center");
 const FAN_CLASS: PCWSTR = w!("LwkDock.Folder");
+const MENU_CLASS: PCWSTR = w!("LwkDock.Menu");
 
 pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
@@ -87,6 +90,8 @@ const BESIDE: usize = 12;
 const NEWS: usize = 13;
 const HOLD: usize = 14;
 const ASIDE: usize = 15;
+const IDLE: usize = 16;
+const HASTE: usize = 17;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -268,6 +273,8 @@ enum Job {
     Folder(Option<String>),
     /// The newest files of a folder in the dock.
     Newest(String),
+    /// The files that were opened lately with an app.
+    Recent(settings::Pin),
 }
 
 enum Done {
@@ -278,6 +285,8 @@ enum Done {
     Apps(Vec<find::Entry>, Vec<files::Place>),
     Folder(Option<String>, Vec<files::Item>),
     Newest(News),
+    /// By the path of the pin.
+    Recent(String, recent::Found),
     /// Files for a query.
     Found(String, Vec<files::Item>),
     Tile(String, i32, Option<Image>),
@@ -303,6 +312,7 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
                     let items = path.as_deref().map_or_else(files::recent, files::list);
                     Done::Folder(path, items)
                 }
+                Job::Recent(pin) => Done::Recent(pin.path.clone(), recent::of(&pin)),
                 Job::Newest(folder) => {
                     let (items, count) = files::newest(&folder, MOST);
                     Done::Newest(News { folder, items, count })
@@ -424,6 +434,9 @@ struct Panel {
     fan: Option<Fan>,
     /// The folder that it will show.
     asked: Option<fan::Asked>,
+    menu: Option<Menu>,
+    /// The icon whose menu comes in a moment.
+    called_menu: Option<menu::Called>,
 }
 
 impl Panel {
@@ -469,6 +482,8 @@ impl Panel {
             center: None,
             fan: None,
             asked: None,
+            menu: None,
+            called_menu: None,
         })
     }
 
@@ -477,7 +492,13 @@ impl Panel {
         let launch = self.launch.as_ref().map(|l| l.sheet.window);
         let center = self.center.as_ref().map(|c| c.sheet.window);
         let fan = self.fan.as_ref().map(|f| f.sheet.window);
-        [Some(self.view), Some(self.pad), peek, launch, center, fan, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
+        let menu = self.menu.as_ref().map(|m| m.sheet.window);
+        [Some(self.view), Some(self.pad), peek, launch, center, fan, menu, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
+    }
+
+    /// Something hangs on the dock: the launcher, a fan or a menu.
+    fn crowned(&self) -> bool {
+        self.launch.is_some() || self.fan.is_some() || self.menu.is_some()
     }
 
     /// Something has to be drawn, and can be.
@@ -487,13 +508,14 @@ impl Panel {
             || self.launch.as_ref().is_some_and(|l| l.busy() || l.sheet.gone())
             || self.center.as_ref().is_some_and(|c| c.sheet.busy() || c.sheet.gone())
             || self.fan.as_ref().is_some_and(|f| f.busy() || f.sheet.gone())
+            || self.menu.as_ref().is_some_and(|m| m.sheet.busy() || m.sheet.gone())
             || self.bar_wall.is_some() && self.bar.as_ref().is_some_and(|b| b.dirty)
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        (self.peek, self.launch, self.center, self.fan) = (None, None, None, None);
+        (self.peek, self.launch, self.center, self.fan, self.menu) = (None, None, None, None, None);
         (self.live, self.bar, self.surface) = (None, None, None);
         unsafe {
             let _ = DestroyWindow(self.pad);
@@ -552,7 +574,7 @@ pub fn run(show_settings: bool) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default();
-        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA), (CENTER_CLASS, PAD_EXTRA), (FAN_CLASS, PAD_EXTRA)] {
+        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA), (LAUNCH_CLASS, PAD_EXTRA), (CENTER_CLASS, PAD_EXTRA), (FAN_CLASS, PAD_EXTRA), (MENU_CLASS, PAD_EXTRA)] {
             let c = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
                 hInstance: instance,
@@ -744,7 +766,7 @@ impl App {
         if let (Some(b), Some((wall, bright))) = (self.here.bar.as_mut().filter(|b| b.dirty), &self.here.bar_wall) {
             drawn = drawn.and(b.draw(&self.gfx, wall, *bright, theme, self.settings.glass));
         }
-        if let Err(e) = drawn.and_then(|_| self.draw_launcher()).and_then(|_| self.draw_center()).and_then(|_| self.draw_fan()) {
+        if let Err(e) = drawn.and_then(|_| self.draw_launcher()).and_then(|_| self.draw_center()).and_then(|_| self.draw_fan()).and_then(|_| self.draw_menu()) {
             self.lost(e);
         }
     }
@@ -870,7 +892,7 @@ impl App {
         self.each(|a| {
             let p = &mut a.here;
             (p.surface, p.peek, p.live, p.wall, p.photo, p.bar_wall) = (None, None, None, None, None, None);
-            (p.launch, p.center, p.fan) = (None, None, None);
+            (p.launch, p.center, p.fan, p.menu) = (None, None, None, None);
             p.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
             if let Some(b) = &mut p.bar {
                 b.forget_surface();
@@ -923,9 +945,10 @@ impl App {
 
     /// Decides whether the dock is out or away.
     fn show_or_hide(&mut self) {
-        // The launcher or the fan hangs on it.
+        // Something hangs on it.
         let held = self.here.launch.as_ref().is_some_and(|l| !l.sheet.closing)
-            || self.here.fan.as_ref().is_some_and(|f| !f.sheet.closing);
+            || self.here.fan.as_ref().is_some_and(|f| !f.sheet.closing)
+            || self.here.menu.as_ref().is_some_and(|m| !m.sheet.closing);
         let away = self.game
             || !held && match self.settings.hide {
                 Hide::Never => self.here.full && !self.here.called,
@@ -1016,11 +1039,12 @@ impl App {
         if !self.hidden() {
             self.here.called = true;
             // Icons do not swell into what is above them.
-            self.here.dock.hover.to = (self.here.launch.is_none() && self.here.fan.is_none()) as i32 as f32;
+            self.here.dock.hover.to = !self.here.crowned() as i32 as f32;
         }
         self.here.dirty = true;
         self.launcher_stays();
         self.fan_stays();
+        self.menu_stays();
 
         let far = (at.0 - self.here.pressed_at.0).abs().max((at.1 - self.here.pressed_at.1).abs()) as f32 > 6.0 * self.here.dock.m.s;
         if let Some(i) = self.here.dock.pressed.filter(|i| far && self.here.dock.items[*i].kind == Kind::App) {
@@ -1051,6 +1075,7 @@ impl App {
         self.here.on_pad = false;
         self.launcher_waits(launch::PATIENCE);
         self.fan_waits(launch::PATIENCE);
+        self.menu_waits(launch::PATIENCE);
         self.here.dock.pressed = None;
         // The cursor may be on its way to the windows above.
         if self.here.peek.is_none() {
@@ -1085,7 +1110,7 @@ impl App {
     /// Looks which windows the cursor asks for.
     fn aim(&mut self) {
         let item = self.here.dock.pointed().map(|i| &self.here.dock.items[i]);
-        let wanted = item.filter(|i| self.settings.previews && self.here.launch.is_none() && self.here.fan.is_none() && !i.windows.is_empty()).map(|i| i.pin.path.clone());
+        let wanted = item.filter(|i| self.settings.previews && !self.here.crowned() && !i.windows.is_empty()).map(|i| i.pin.path.clone());
         if wanted != self.here.peek_at {
             self.here.peek_at = wanted;
             self.timer(PEEK, if self.here.peek.is_some() { 90 } else { REST_ON_ICON });
@@ -1126,7 +1151,7 @@ impl App {
     fn close_peek(&mut self) {
         self.stop(PEEK);
         self.here.peek = None;
-        (self.here.on_peek, self.here.dock.quiet) = (false, self.here.launch.is_some() || self.here.fan.is_some());
+        (self.here.on_peek, self.here.dock.quiet) = (false, self.here.crowned());
     }
 
     fn handle_peek(&mut self, m: Msg) {
@@ -1276,6 +1301,7 @@ impl App {
 
     /// `by_key`: with a number instead of the mouse.
     fn click(&mut self, i: usize, by_key: bool) {
+        self.close_menu(self.here.dock.items[i].kind == Kind::Moon);
         let item = &self.here.dock.items[i];
         if item.kind == Kind::App
             && item.windows.is_empty()
@@ -1307,94 +1333,6 @@ impl App {
     fn open(&mut self, i: usize) {
         apps::open(&self.here.dock.items[i].pin.path);
         self.here.dock.start_hop(i);
-    }
-
-    fn menu(&mut self, i: Option<usize>, x: i32, y: i32) {
-        const OPEN: usize = 1;
-        const KEEP: usize = 2;
-        const CLOSE: usize = 3;
-        const SETTINGS: usize = 4;
-        const QUIT: usize = 5;
-        const EMPTY: usize = 6;
-        const TASKBAR: usize = 7;
-        const WINDOWS: usize = 8;
-        const WINDOW: usize = 100;
-        self.close_peek();
-        let bin = i.is_some_and(|i| self.here.dock.items[i].kind == Kind::Bin);
-        let item = i.map(|i| &self.here.dock.items[i]).filter(|i| i.kind == Kind::App);
-        let chosen = unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let add = |id: usize, text: &str| {
-                let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
-            };
-            let line = || {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            };
-            if let Some(item) = item {
-                for (n, w) in item.windows.iter().take(10).enumerate() {
-                    let mut buf = [0u16; 60];
-                    let len = GetWindowTextW(hwnd(*w), &mut buf);
-                    // "&" would underline the next letter.
-                    add(WINDOW + n, &String::from_utf16_lossy(&buf[..len as usize]).replace('&', "&&"));
-                }
-                if !item.windows.is_empty() {
-                    line();
-                }
-                add(OPEN, if item.windows.is_empty() { "Open" } else { "New window" });
-                add(KEEP, if item.pinned { "Remove from dock" } else { "Keep in dock" });
-                if !item.windows.is_empty() {
-                    line();
-                    add(CLOSE, if item.windows.len() == 1 { "Close" } else { "Close all windows" });
-                }
-            } else if bin {
-                add(OPEN, "Open");
-                if self.here.dock.bin_full {
-                    add(EMPTY, "Empty Recycle Bin...");
-                }
-            } else {
-                if i.is_some() {
-                    add(WINDOWS, "Windows Start menu");
-                }
-                if self.settings.replace_taskbar {
-                    add(TASKBAR, "Show the taskbar for a moment");
-                }
-                add(SETTINGS, "LwkDock settings");
-                line();
-                add(QUIT, "Quit LwkDock");
-            }
-            let before = GetForegroundWindow();
-            // Without this, a click elsewhere would not close the menu.
-            let _ = SetForegroundWindow(self.here.pad);
-            let flags = TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_RIGHTBUTTON;
-            let chosen = TrackPopupMenu(menu, flags, x, y, None, self.here.pad, None).0 as usize;
-            let _ = DestroyMenu(menu);
-            if chosen == 0 || chosen == KEEP {
-                let _ = SetForegroundWindow(before);
-            }
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            if !PtInRect(&self.here.pad_at, p).as_bool() {
-                self.mouse_left();
-            }
-            chosen
-        };
-        match (chosen, i) {
-            (SETTINGS, _) => self.open_settings(),
-            (TASKBAR, _) => taskbar::lend(),
-            (WINDOWS, _) => winkey::windows_menu(),
-            (QUIT, _) => self.quit = true,
-            (OPEN, _) if bin => apps::open(apps::BIN),
-            (EMPTY, _) => apps::empty_bin(),
-            (OPEN, Some(i)) => self.open(i),
-            (KEEP, Some(i)) => self.keep(i),
-            (CLOSE, Some(i)) => self.here.dock.items[i].windows.iter().for_each(|w| apps::close(*w)),
-            (n, Some(i)) if n >= WINDOW => {
-                if let Some(w) = self.here.dock.items[i].windows.get(n - WINDOW) {
-                    apps::show(*w);
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Pins an app, or no longer.
@@ -1462,6 +1400,9 @@ impl App {
         if self.here.fan.as_ref().is_some_and(|f| f.sheet.window == window) {
             return self.handle_fan(m);
         }
+        if self.here.menu.as_ref().is_some_and(|x| x.sheet.window == window) {
+            return self.handle_menu(m);
+        }
         let mouse = (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m.msg) || matches!(m.msg, WM_MOUSELEAVE | WM_CAPTURECHANGED);
         if mouse && window != self.here.pad {
             // From a window that is gone by now.
@@ -1501,7 +1442,7 @@ impl App {
             }
             WM_RBUTTONUP if !self.hidden() => {
                 self.mouse_at(m.l);
-                self.menu(self.here.dock.pointed(), m.l.0 as i16 as i32, self.here.pad_at.top - 4);
+                self.call_menu(self.here.dock.pointed(), point(m.l).0);
             }
             WM_TIMER => {
                 self.stop(m.w.0);
@@ -1550,6 +1491,8 @@ impl App {
                     HOLD => self.hold_timer(),
                     OUTSIDE => self.launcher_timer(),
                     ASIDE => self.fan_timer(),
+                    IDLE => self.menu_timer(),
+                    HASTE => self.take_recent(None, recent::Found::default()),
                     SAVE => settings::save(&self.settings),
                     _ => {}
                 }
@@ -1629,6 +1572,11 @@ impl App {
                         self.shelf.recent = items.clone();
                     }
                     self.each(|a| a.launcher_hears(|l, _| l.state.fill_folder(&path, &items)));
+                    continue;
+                }
+                Done::Recent(path, found) => {
+                    log!("{} recent files, {} folders", found.files.len(), found.folders.len());
+                    self.each(|a| a.take_recent(Some(&path), found.clone()));
                     continue;
                 }
                 Done::Newest(news) => {

@@ -19,6 +19,7 @@ impl App {
             l.sheet.close(true);
             return self.launcher_left();
         }
+        self.close_menu(true);
         self.close_fan(true);
         self.close_peek();
         self.read_apps();
@@ -147,6 +148,9 @@ impl App {
             if let Some(f) = &mut a.here.fan {
                 f.sheet.dirty = true;
             }
+            if let Some(m) = &mut a.here.menu {
+                m.sheet.dirty = true;
+            }
         });
     }
 
@@ -159,7 +163,7 @@ impl App {
         l.point_at(&place);
         if l.sheet.gone() {
             self.here.launch = None;
-            self.here.dock.quiet = self.here.fan.is_some();
+            self.here.dock.quiet = self.here.crowned();
             self.here.dirty = true;
             return Ok(());
         }

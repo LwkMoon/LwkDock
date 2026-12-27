@@ -70,6 +70,12 @@ pub fn away(path: &str) -> bool {
     own && !path.starts_with("shell:") && in_the_cloud(path)
 }
 
+/// A file by its path, if it is there.
+pub fn item_at(path: &str) -> Option<Item> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(Item::new(Path::new(path), m.is_dir(), m.len(), m.modified().ok()))
+}
+
 /// Where an icon is taken from, for the path of a file with it.
 pub fn icon_source(item: &Item) -> String {
     // Folders can have an icon of their own, so this one is asked.
