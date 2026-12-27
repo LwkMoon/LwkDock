@@ -143,19 +143,28 @@ unsafe fn covers(w: HWND, area: &RECT) -> bool {
         }
         // Our own settings window never sends the dock away while you try
         // things out.
-        let mut pid = 0;
-        GetWindowThreadProcessId(w, Some(&mut pid));
-        const SHELL: [&str; 7] = [
-            "Progman",
-            "WorkerW",
-            "Shell_TrayWnd",
-            "Shell_SecondaryTrayWnd",
-            "NotifyIconOverflowWindow",
-            "Windows.UI.Core.CoreWindow",
-            "XamlExplorerHostIslandWindow",
-        ];
-        pid != std::process::id() && !SHELL.contains(&class(w).as_str())
+        !is_own(w) && !is_shell(w)
     }
+}
+
+pub fn is_own(w: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+/// The desktop, the taskbar, the Start menu and the like.
+pub fn is_shell(w: HWND) -> bool {
+    const SHELL: [&str; 7] = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+    ];
+    SHELL.contains(&class(w).as_str())
 }
 
 /// On another desktop, or a Store app that sleeps.

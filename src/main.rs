@@ -6,15 +6,19 @@ mod log;
 mod app;
 mod apps;
 mod autostart;
+mod bar;
 mod dock;
 mod edge;
 mod gfx;
+mod live;
 mod motion;
 mod peek;
 mod picture;
 mod prefs;
 mod settings;
 mod shot;
+mod status;
+mod taskbar;
 mod theme;
 
 use windows::Win32::Foundation::*;
@@ -39,6 +43,9 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if first == Some("--guard") {
+        return taskbar::guard(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0));
     }
     // Only one dock at a time. Opening it again shows the settings.
     // A trial copy with its own settings can run beside it.

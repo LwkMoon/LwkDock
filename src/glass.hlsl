@@ -35,6 +35,22 @@ float3 behind(float2 px, float blur) {
     return lerp(sharp.SampleLevel(linear_clamp, uv, 0).rgb, soft.SampleLevel(linear_clamp, uv, 0).rgb, blur);
 }
 
+// Blurs in one direction, for the live picture. `slab.xy` is a step along it and
+// `slab.zw` one across, so that no pixel is left out when it gets smaller.
+float4 soften(float4 at : SV_Position) : SV_Target {
+    float2 uv = at.xy / view;
+    float3 sum = 0;
+    float total = 0;
+    for (int i = -16; i <= 16; i++) {
+        float t = i * 0.5;
+        float w = exp(-t * t / 24);
+        float2 p = uv + t * slab.xy;
+        sum += w * (sharp.SampleLevel(linear_clamp, p + slab.zw, 0).rgb + sharp.SampleLevel(linear_clamp, p - slab.zw, 0).rgb);
+        total += 2 * w;
+    }
+    return float4(sum / total, 1);
+}
+
 float4 glass(float4 at : SV_Position) : SV_Target {
     float2 p = at.xy - slab.xy;
     float d = distance_to(p);

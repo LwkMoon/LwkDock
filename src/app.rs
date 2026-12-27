@@ -1,24 +1,30 @@
 //! The windows on the screen, and what happens when something changes.
 //!
-//! There are two: the view is large, shows the dock and lets every click
+//! For each screen there are two: the view is large, shows the dock and lets every click
 //! through. The pad is invisible, lies exactly on the dock and takes the mouse.
 //!
 //! Windows calls `on_message` at any time, even while the app is busy. So it
 //! only writes down what happened, and the loop in `run` deals with it.
 
 use crate::apps::{self, Id, hwnd};
+use crate::bar::Bar;
 use crate::dock::*;
 use crate::edge::{self, Zone};
 use crate::gfx::*;
+use crate::live::Live;
 use crate::peek::{Hit, Peek, Place};
 use crate::picture::{self, Backdrop, Image, high, wide};
 use crate::prefs::{Action, Prefs};
 use crate::settings::{self, Hide, Settings};
+use crate::status::{Sound, Status};
 use crate::theme::{self, Theme};
+use crate::{status, taskbar};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
+
+mod top;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -35,6 +41,7 @@ pub const VIEW_CLASS: PCWSTR = w!("LwkDock.View");
 const PAD_CLASS: PCWSTR = w!("LwkDock.Pad");
 const PREFS_CLASS: PCWSTR = w!("LwkDock.Settings");
 const PEEK_CLASS: PCWSTR = w!("LwkDock.Peek");
+const BAR_CLASS: PCWSTR = w!("LwkDock.Bar");
 
 pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
@@ -44,6 +51,10 @@ const WM_DONE: u32 = WM_APP + 3;
 const WM_EDGE: u32 = WM_APP + 4;
 /// Something changed in the Recycle Bin.
 const WM_BIN: u32 = WM_APP + 5;
+/// Windows has something to say about the place of the menu bar.
+const WM_BAR: u32 = WM_APP + 6;
+/// The volume changed.
+const WM_SOUND: u32 = WM_APP + 7;
 
 // Timers.
 const REFRESH: usize = 1;
@@ -53,6 +64,7 @@ const WALLPAPER: usize = 4;
 const SAVE: usize = 5;
 const COVER: usize = 6;
 const PEEK: usize = 7;
+const TICK: usize = 8;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -75,6 +87,8 @@ thread_local! {
     static INBOX: RefCell<Vec<Msg>> = const { RefCell::new(Vec::new()) };
     static VIEW: Cell<isize> = const { Cell::new(0) };
     static REFRESH_DUE: Cell<bool> = const { Cell::new(false) };
+    /// Explorer started again, and made a new taskbar.
+    static NEW_TASKBAR: Cell<u32> = const { Cell::new(0) };
     static COVER_DUE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -102,9 +116,16 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
             | WM_BIN
             | WM_DROPFILES
             | WM_CAPTURECHANGED
-    );
+            | WM_MOUSEWHEEL
+            | WM_POWERBROADCAST
+            | WM_BAR
+            | WM_SOUND
+    ) || msg != 0 && msg == NEW_TASKBAR.get();
     if wanted {
-        if pad && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
+        if msg == WM_MOUSEWHEEL && !pad {
+            return LRESULT(0);
+        }
+        if pad && msg != WM_MOUSEWHEEL && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
             // The pad moves, so its own coordinates would soon be wrong.
             let mut p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
             unsafe {
@@ -119,6 +140,10 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
         unsafe {
             let _ = EndMenu();
         }
+    }
+    if msg == WM_ENDSESSION && w.0 != 0 {
+        // There is no time for anything else when Windows shuts down.
+        taskbar::bring_back();
     }
     match msg {
         WM_MOUSEACTIVATE if pad => LRESULT(MA_NOACTIVATE as isize),
@@ -141,13 +166,13 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, window: HWND, o
         }
     };
     after(&COVER_DUE, COVER, 40);
-    // A window that only moves changes nothing in the dock itself.
-    if event != EVENT_OBJECT_LOCATIONCHANGE {
+    // A window that only moves, or gets another title, changes nothing in the
+    // dock itself.
+    if event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_NAMECHANGE {
         after(&REFRESH_DUE, REFRESH, 80);
     }
 }
 
-/// The main screen.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Screen {
     pub all: RECT,
@@ -158,14 +183,45 @@ pub struct Screen {
 
 impl Screen {
     pub fn main() -> Self {
+        Self::of(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
+    }
+
+    fn of(monitor: HMONITOR) -> Self {
         unsafe {
-            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(monitor, &mut info);
             let (mut x, mut y) = (96, 96);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
             Self { all: info.rcMonitor, work: info.rcWork, scale: x as f32 / 96.0 }
         }
+    }
+
+    /// The main one first.
+    fn list(all: bool) -> Vec<Self> {
+        unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
+            unsafe { (*(list.0 as *mut Vec<HMONITOR>)).push(m) };
+            true.into()
+        }
+        let main = Self::main();
+        if cfg!(debug_assertions) && std::env::var_os("LWKDOCK_SPLIT").is_some() {
+            // For tests on a single screen: treats its halves as two.
+            return main.halves().into_iter().take(if all { 2 } else { 1 }).collect();
+        }
+        let mut found: Vec<HMONITOR> = Vec::new();
+        if all {
+            unsafe {
+                let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut found as *mut _ as isize));
+            }
+        }
+        let others = found.into_iter().map(Self::of).filter(|s| s.all != main.all);
+        std::iter::once(main).chain(others).collect()
+    }
+
+    fn halves(&self) -> [Self; 2] {
+        let middle = (self.all.left + self.all.right) / 2;
+        let (mut a, mut b) = (*self, *self);
+        (a.all.right, a.work.right, b.all.left, b.work.left) = (middle, middle, middle, middle);
+        [a, b]
     }
 }
 
@@ -179,12 +235,14 @@ enum Job {
     Wallpaper(RECT, RECT),
     /// Looks whether there is something in the Recycle Bin.
     Bin,
+    Status,
 }
 
 enum Done {
     Icon(String, Option<Image>, String),
     Wallpaper(Backdrop, RECT),
     Bin(bool),
+    Status(Status),
 }
 
 /// Icons and wallpapers take a while, so another thread loads them.
@@ -199,6 +257,7 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
             let result = match job {
                 Job::Icon(pin, size) => Done::Icon(pin.path.clone(), picture::icon(&pin.path, size), apps::name_of(&pin)),
                 Job::Bin => Done::Bin(apps::bin_full()),
+                Job::Status => Done::Status(status::read()),
                 Job::Wallpaper(screen, strip) => Done::Wallpaper(picture::wallpaper(screen, strip), strip),
             };
             if outbox.send(result).is_err() {
@@ -212,34 +271,23 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
     (jobs, done)
 }
 
-struct App {
-    instance: HINSTANCE,
-    gfx: Gfx,
+/// The dock on one screen.
+struct Panel {
     view: HWND,
     pad: HWND,
     surface: Option<Surface>,
     screen: Screen,
-    settings: Settings,
     dock: Dock,
-    prefs: Option<Prefs>,
-    /// The wallpaper, and a photo of what covers it.
+    /// The wallpaper, a photo of what covers it, and a live picture of that.
     wall: Option<Scene>,
     photo: Option<Scene>,
+    live: Option<Live>,
     /// The dock came up over a window, so its glass shows the photo.
     over_window: bool,
-    /// Size of the loaded icons.
-    icon_px: i32,
-    jobs: Sender<Job>,
-    done: Receiver<Done>,
-    known: HashMap<isize, Id>,
-    hooks: Vec<HWINEVENTHOOK>,
-    front_hook: Option<(u32, HWINEVENTHOOK)>,
     /// A window lies where the dock is.
     covered: bool,
     /// An app fills the whole screen.
     full: bool,
-    /// A game has the screen for itself.
-    game: bool,
     /// The view is on the screen. It is not while the dock is away.
     shown: bool,
     /// The cursor called the dock back, or is on it.
@@ -251,10 +299,108 @@ struct App {
     /// The app whose windows are to be shown, and whether the cursor is on them.
     peek_at: Option<String>,
     on_peek: bool,
-    bin_watch: u32,
     pad_at: RECT,
+    /// Where the view lies.
+    strip: RECT,
     dirty: bool,
     last: Option<Instant>,
+    bar: Option<Bar>,
+    /// The wallpaper behind the menu bar, and whether it is a light one.
+    bar_wall: Option<(Scene, bool)>,
+}
+
+impl Panel {
+    fn new(instance: HINSTANCE, screen: Screen, settings: &Settings) -> Result<Self> {
+        let quiet = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        let (view, pad) = unsafe {
+            let make = |ex, class| CreateWindowExW(ex, class, w!("LwkDock"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None);
+            let view = make(quiet | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, VIEW_CLASS)?;
+            let pad = make(quiet, PAD_CLASS)?;
+            // Nearly invisible: windows that cannot be seen at all get no clicks.
+            SetLayeredWindowAttributes(pad, COLORREF(0), 1, LWA_ALPHA)?;
+            DragAcceptFiles(pad, true);
+            (view, pad)
+        };
+        Ok(Self {
+            view,
+            pad,
+            surface: None,
+            screen,
+            dock: Dock::new(Metrics::new(settings, screen.scale, wide(&screen.work) as f32)),
+            wall: None,
+            photo: None,
+            live: None,
+            over_window: false,
+            covered: false,
+            full: false,
+            shown: false,
+            called: false,
+            on_pad: false,
+            pressed_at: (0, 0),
+            peek: None,
+            peek_at: None,
+            on_peek: false,
+            pad_at: RECT::default(),
+            strip: RECT::default(),
+            dirty: false,
+            last: None,
+            bar: None,
+            bar_wall: None,
+        })
+    }
+
+    fn owns(&self, window: HWND) -> bool {
+        let peek = self.peek.as_ref().map(|p| p.window);
+        [Some(self.view), Some(self.pad), peek, self.bar.as_ref().map(|b| b.window)].contains(&Some(window))
+    }
+
+    /// Something has to be drawn, and can be.
+    fn busy(&self) -> bool {
+        self.wall.is_some() && (self.dirty || self.dock.moving())
+            || self.peek.as_ref().is_some_and(Peek::busy)
+            || self.bar_wall.is_some() && self.bar.as_ref().is_some_and(|b| b.dirty)
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        (self.peek, self.live, self.bar, self.surface) = (None, None, None, None);
+        unsafe {
+            let _ = DestroyWindow(self.pad);
+            let _ = DestroyWindow(self.view);
+        }
+    }
+}
+
+struct App {
+    instance: HINSTANCE,
+    gfx: Gfx,
+    /// The dock that is dealt with right now. That is the one on the main
+    /// screen, except while something happens on another one.
+    here: Panel,
+    others: Vec<Panel>,
+    settings: Settings,
+    prefs: Option<Prefs>,
+    /// Size of the loaded icons.
+    icon_px: i32,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    known: HashMap<isize, Id>,
+    hooks: Vec<HWINEVENTHOOK>,
+    front_hook: Option<(u32, HWINEVENTHOOK)>,
+    /// A game has the screen for itself.
+    game: bool,
+    /// The clock of the menu bar runs.
+    ticking: bool,
+    /// The views of the docks that wait for the cursor at the edge.
+    waiting: Vec<isize>,
+    bin_watch: u32,
+    status: Status,
+    sound: Option<Sound>,
+    /// Another screen, or a setting that changes the windows.
+    refit: bool,
+    /// The graphics card went away, for example for a driver update.
+    broken: bool,
     quit: bool,
 }
 
@@ -262,7 +408,7 @@ pub fn run(show_settings: bool) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default();
-        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA)] {
+        for (class, extra) in [(VIEW_CLASS, 0), (PAD_CLASS, PAD_EXTRA), (PREFS_CLASS, 0), (PEEK_CLASS, PAD_EXTRA), (BAR_CLASS, PAD_EXTRA)] {
             let c = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
                 hInstance: instance,
@@ -275,58 +421,39 @@ pub fn run(show_settings: bool) -> Result<()> {
             RegisterClassW(&c);
         }
         dark_menus();
-        let quiet = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-        let make = |ex, class| CreateWindowExW(ex, class, w!("LwkDock"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None);
-        let view = make(quiet | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, VIEW_CLASS)?;
-        let pad = make(quiet, PAD_CLASS)?;
-        // Nearly invisible: windows that cannot be seen at all get no clicks.
-        SetLayeredWindowAttributes(pad, COLORREF(0), 1, LWA_ALPHA)?;
-        DragAcceptFiles(pad, true);
-        VIEW.set(view.0 as isize);
-
         let mut settings = settings::load();
         if settings.pins.is_none() {
             settings.pins = Some(apps::taskbar_pins());
             settings::save(&settings);
         }
         crate::autostart::repair();
+        let here = Panel::new(instance, Screen::list(false)[0], &settings)?;
+        let view = here.view;
+        VIEW.set(view.0 as isize);
+        NEW_TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         edge::start(view, WM_EDGE);
         let (jobs, done) = worker(view.0 as isize);
-        let screen = Screen::main();
-        let dock = Dock::new(Metrics::new(&settings, screen.scale, wide(&screen.work) as f32));
         let mut app = App {
             instance,
             gfx: Gfx::new()?,
-            view,
-            pad,
-            surface: None,
-            screen,
+            here,
+            others: Vec::new(),
             settings,
-            dock,
             prefs: None,
-            wall: None,
-            photo: None,
-            over_window: false,
             icon_px: 0,
             jobs,
             done,
             known: HashMap::new(),
             hooks: Vec::new(),
             front_hook: None,
-            covered: false,
-            full: false,
             game: false,
-            shown: false,
-            called: false,
-            on_pad: false,
-            pressed_at: (0, 0),
-            peek: None,
-            peek_at: None,
-            on_peek: false,
+            ticking: false,
+            waiting: Vec::new(),
             bin_watch: 0,
-            pad_at: RECT::default(),
-            dirty: false,
-            last: None,
+            status: Status::default(),
+            sound: None,
+            refit: false,
+            broken: false,
             quit: false,
         };
         // Only what can change the dock: another window in front, minimised or
@@ -341,8 +468,9 @@ pub fn run(show_settings: bool) -> Result<()> {
             app.hooks.push(SetWinEventHook(from, to, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
         }
         app.bin_watch = apps::watch_bin(view, WM_BIN);
-        app.fit_screen()?;
-        app.refresh();
+        // Also brings it back if the last time ended badly.
+        app.apply_taskbar();
+        app.fit_all();
         if show_settings {
             app.open_settings();
         }
@@ -368,14 +496,16 @@ impl App {
     fn main_loop(&mut self) {
         let mut msg = MSG::default();
         while !self.quit {
-            // Nothing can be drawn before the wallpaper is there.
-            let ready = self.wall.is_some();
-            let peeking = self.peek.as_ref().is_some_and(Peek::busy);
-            let busy = ready && (self.dirty || self.dock.moving()) || peeking || self.prefs.as_ref().is_some_and(|p| p.dirty);
+            let busy = self.any(Panel::busy) || self.prefs.as_ref().is_some_and(|p| p.dirty);
             unsafe {
-                // Sleeps here while nothing moves.
-                if !busy {
-                    self.last = None;
+                if !busy && self.any(|p| p.live.is_some()) {
+                    // Looks at the screen again after a moment, or at once if
+                    // there is a message.
+                    let ms = if self.any(|p| p.dock.hover.to > 0.0) { 16 } else { 33 };
+                    MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                } else if !busy {
+                    // Sleeps here while nothing moves.
+                    self.each(|a| a.here.last = None);
                     if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                         break;
                     }
@@ -391,22 +521,63 @@ impl App {
             for m in INBOX.take() {
                 self.handle(m);
             }
+            if self.broken {
+                self.repair();
+            }
+            if std::mem::take(&mut self.refit) {
+                self.fit_all();
+            }
             if let Some(p) = &mut self.prefs
                 && p.dirty
                 && let Err(e) = p.draw(&self.gfx, &self.settings)
             {
                 self.lost(e);
             }
-            if self.wall.is_some() && (self.dirty || self.dock.moving()) {
-                self.frame();
+            self.each(Self::draw);
+        }
+    }
+
+    fn any(&self, f: impl Fn(&Panel) -> bool) -> bool {
+        f(&self.here) || self.others.iter().any(f)
+    }
+
+    /// Does something for the dock on each screen.
+    fn each(&mut self, mut f: impl FnMut(&mut Self)) {
+        f(self);
+        for i in 0..self.others.len() {
+            std::mem::swap(&mut self.here, &mut self.others[i]);
+            f(self);
+            std::mem::swap(&mut self.here, &mut self.others[i]);
+        }
+    }
+
+    /// Everything on this screen that has to be drawn.
+    fn draw(&mut self) {
+        if let Some(live) = &mut self.here.live {
+            match live.update(&self.gfx) {
+                Ok(new) => self.here.dirty |= new,
+                Err(e) => {
+                    // Happens when the screen changes, or is locked.
+                    log!("live glass: {e}");
+                    self.here.live = None;
+                    self.here.dirty = true;
+                    main_timer(COVER, 500);
+                }
             }
-            let theme = self.theme();
-            if let Some(p) = &mut self.peek
-                && p.busy()
-                && let Err(e) = p.draw(&self.gfx, theme, 1.0 / 60.0)
-            {
-                self.lost(e);
-            }
+        }
+        if self.here.wall.is_some() && (self.here.dirty || self.here.dock.moving()) {
+            self.frame();
+        }
+        let theme = self.theme();
+        let mut drawn = Ok(());
+        if let Some(p) = self.here.peek.as_mut().filter(|p| p.busy()) {
+            drawn = p.draw(&self.gfx, theme, 1.0 / 60.0);
+        }
+        if let (Some(b), Some((wall, bright))) = (self.here.bar.as_mut().filter(|b| b.dirty), &self.here.bar_wall) {
+            drawn = drawn.and(b.draw(&self.gfx, wall, *bright, theme, self.settings.glass));
+        }
+        if let Err(e) = drawn {
+            self.lost(e);
         }
     }
 
@@ -416,15 +587,15 @@ impl App {
                 let _ = UnhookWinEvent(h);
             }
             edge::watch(Vec::new());
-            self.peek = None;
             let _ = SHChangeNotifyDeregister(self.bin_watch);
-            self.surface = None;
-            if let Some(p) = self.prefs.take() {
-                p.close();
-            }
-            let _ = DestroyWindow(self.pad);
-            let _ = DestroyWindow(self.view);
         }
+        if let Some(p) = self.prefs.take() {
+            p.close();
+        }
+        self.sound = None;
+        self.others.clear();
+        self.here.bar = None;
+        taskbar::bring_back();
         settings::save(&self.settings);
     }
 
@@ -435,70 +606,109 @@ impl App {
     // ---------------------------------------------------------------- drawing
 
     fn strip(&self) -> RECT {
-        let w = self.screen.work;
-        RECT { top: w.bottom - self.dock.m.height as i32, ..w }
+        let w = self.here.screen.work;
+        RECT { top: w.bottom - self.here.dock.m.height as i32, ..w }
+    }
+
+    /// One dock for each screen, all in their places.
+    fn fit_all(&mut self) {
+        let mut screens = Screen::list(self.settings.everywhere).into_iter();
+        if let Some(main) = screens.next() {
+            self.here.screen = main;
+        }
+        let mut old = std::mem::take(&mut self.others);
+        for screen in screens {
+            let known = old.iter().position(|p| p.screen.all == screen.all);
+            let panel = match known {
+                Some(i) => Ok(old.remove(i)),
+                None => Panel::new(self.instance, screen, &self.settings),
+            };
+            match panel {
+                Ok(mut p) => {
+                    p.screen = screen;
+                    self.others.push(p);
+                }
+                Err(e) => log!("another screen: {e}"),
+            }
+        }
+        drop(old);
+        self.each(|a| {
+            if let Err(e) = a.fit_bar().and_then(|_| a.fit_screen()) {
+                a.lost(e);
+            }
+        });
+        if self.ticking != self.settings.menu_bar {
+            self.tick();
+        }
+        self.refresh();
     }
 
     /// Makes the view as large as the settings and the screen ask for.
     fn fit_screen(&mut self) -> Result<()> {
-        self.screen = Screen::main();
-        self.dock.m = Metrics::new(&self.settings, self.screen.scale, wide(&self.screen.work) as f32);
-        self.dock.gain = self.settings.magnification;
-        self.dock.layout();
+        self.here.dock.m = Metrics::new(&self.settings, self.here.screen.scale, wide(&self.here.screen.work) as f32);
+        self.here.dock.gain = self.settings.magnification;
+        self.here.dock.layout();
         let r = self.strip();
         let (w, h) = (wide(&r) as u32, high(&r) as u32);
-        if self.surface.as_ref().is_none_or(|s| (s.width, s.height) != (w, h)) {
-            self.surface = None;
-            self.photo = None;
-            self.surface = Some(Surface::window(&self.gfx, self.view, w, h)?);
-            let _ = self.jobs.send(Job::Wallpaper(self.screen.all, r));
+        if self.here.surface.as_ref().is_none_or(|s| (s.width, s.height) != (w, h)) {
+            (self.here.surface, self.here.photo, self.here.live, self.here.wall) = (None, None, None, None);
+            self.here.surface = Some(Surface::window(&self.gfx, self.here.view, w, h)?);
+        }
+        if self.here.wall.is_none() || r != self.here.strip {
+            self.here.strip = r;
+            self.here.live = None;
+            let _ = self.jobs.send(Job::Wallpaper(self.here.screen.all, r));
         }
         unsafe {
-            SetWindowPos(self.view, Some(HWND_TOPMOST), r.left, r.top, w as i32, h as i32, SWP_NOACTIVATE | SWP_NOREDRAW)?;
+            SetWindowPos(self.here.view, Some(HWND_TOPMOST), r.left, r.top, w as i32, h as i32, SWP_NOACTIVATE | SWP_NOREDRAW)?;
         }
-        self.dirty = true;
+        self.here.dirty = true;
         Ok(())
     }
 
     fn frame(&mut self) {
         let now = Instant::now();
-        let dt = self.last.replace(now).map_or(1.0 / 60.0, |l| (now - l).as_secs_f32()).min(0.05);
-        self.dirty = false;
+        let dt = self.here.last.replace(now).map_or(1.0 / 60.0, |l| (now - l).as_secs_f32()).min(0.05);
+        self.here.dirty = false;
         if animations_off() {
-            self.dock.step(10.0);
+            self.here.dock.step(10.0);
         }
-        self.dock.step(dt);
+        self.here.dock.step(dt);
         self.place_pad();
-        if self.hidden() && !self.dock.slide.moving() {
+        if self.hidden() && !self.here.dock.slide.moving() {
+            self.here.live = None;
             return self.show_view(false);
         }
-        let photo = self.photo.as_ref().filter(|_| self.over_window);
-        let scene = photo.or(self.wall.as_ref());
-        let (Some(surface), Some(scene)) = (&self.surface, scene) else { return };
-        let drawn = self.dock.draw(&self.gfx, surface, scene, self.theme(), &self.settings).and_then(|_| surface.present());
+        let live = self.here.live.as_ref().filter(|l| l.ready()).map(|l| &l.scene);
+        let photo = self.here.photo.as_ref().filter(|_| self.here.over_window);
+        let scene = live.or(photo).or(self.here.wall.as_ref());
+        let (Some(surface), Some(scene)) = (&self.here.surface, scene) else { return };
+        let drawn = self.here.dock.draw(&self.gfx, surface, scene, self.theme(), &self.settings).and_then(|_| surface.present());
         if let Err(e) = drawn {
             self.lost(e);
         }
     }
 
-    /// The graphics card went away, for example for a driver update.
     fn lost(&mut self, e: Error) {
         log!("drawing: {e}");
-        self.surface = None;
-        self.peek = None;
-        (self.wall, self.photo) = (None, None);
-        self.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
+        self.broken = true;
+    }
+
+    fn repair(&mut self) {
+        self.broken = false;
+        self.each(|a| {
+            let p = &mut a.here;
+            (p.surface, p.peek, p.live, p.wall, p.photo, p.bar_wall) = (None, None, None, None, None, None);
+            p.dock.items.iter_mut().for_each(|i| (i.bitmap, i.asked) = (None, false));
+            if let Some(b) = &mut p.bar {
+                b.forget_surface();
+            }
+        });
         if let Some(p) = &mut self.prefs {
             p.forget_surface();
         }
         match Gfx::new() {
-            Ok(g) => {
-                self.gfx = g;
-                if self.fit_screen().is_err() {
-                    self.quit = true;
-                }
-                self.refresh();
-            }
+            Ok(g) => (self.gfx, self.refit) = (g, true),
             Err(e) => {
                 log!("no graphics: {e}");
                 self.quit = true;
@@ -509,24 +719,24 @@ impl App {
     // ------------------------------------------------------- where the mouse is
 
     fn hidden(&self) -> bool {
-        self.dock.slide.to > 0.5
+        self.here.dock.slide.to > 0.5
     }
 
     /// Lays the pad on the dock.
     fn place_pad(&mut self) {
-        let (strip, b, m) = (self.strip(), self.dock.bar, self.dock.m);
+        let (strip, b, m) = (self.strip(), self.here.dock.bar, self.here.dock.m);
         let (l, r) = (strip.left + b.x.floor() as i32, strip.left + b.right().ceil() as i32);
         let mut height = m.bar + m.margin;
-        if self.dock.hover.to > 0.0 {
+        if self.here.dock.hover.to > 0.0 {
             // Up to the top of the largest icon.
             height = height.max(m.margin + m.under + m.icon * (1.0 + self.settings.magnification));
         }
         let top = strip.bottom - height.ceil() as i32;
         let at = RECT { left: l, top, right: r, bottom: strip.bottom };
-        if at != self.pad_at {
-            self.pad_at = at;
+        if at != self.here.pad_at {
+            self.here.pad_at = at;
             unsafe {
-                let _ = SetWindowPos(self.pad, Some(HWND_TOPMOST), l, top, r - l, strip.bottom - top, SWP_NOACTIVATE | SWP_NOREDRAW);
+                let _ = SetWindowPos(self.here.pad, Some(HWND_TOPMOST), l, top, r - l, strip.bottom - top, SWP_NOACTIVATE | SWP_NOREDRAW);
             }
         }
     }
@@ -534,52 +744,69 @@ impl App {
     /// Where the cursor calls the dock: as wide as the dock, at the very edge of
     /// the screen, which is below the taskbar.
     fn zone(&self) -> Zone {
-        let (left, b) = (self.strip().left as f32, self.dock.bar);
-        let half = (b.w / 2.0).max(150.0 * self.dock.m.s);
-        Zone { left: (left + b.cx() - half) as i32, right: (left + b.cx() + half) as i32, bottom: self.screen.all.bottom }
+        let (left, b) = (self.strip().left as f32, self.here.dock.bar);
+        let half = (b.w / 2.0).max(150.0 * self.here.dock.m.s);
+        Zone { left: (left + b.cx() - half) as i32, right: (left + b.cx() + half) as i32, bottom: self.here.screen.all.bottom }
     }
 
     /// Decides whether the dock is out or away.
     fn show_or_hide(&mut self) {
         let away = self.game
             || match self.settings.hide {
-                Hide::Never => self.full && !self.called,
-                Hide::Smart => (self.covered || self.full) && !self.called,
-                Hide::Always => !self.called,
+                Hide::Never => self.here.full && !self.here.called,
+                Hide::Smart => (self.here.covered || self.here.full) && !self.here.called,
+                Hide::Always => !self.here.called,
             };
-        if !self.covered {
-            self.over_window = false;
-        } else if !away && self.dock.slide.x > 0.99 && !self.dock.slide.moving() {
+        self.watch_behind(away);
+        if !self.here.covered || self.here.live.is_some() {
+            self.here.over_window = false;
+        } else if !away && self.here.dock.slide.x > 0.99 && !self.here.dock.slide.moving() {
             // The dock is out of sight now, so it is not in the photo.
-            self.photo = picture::photo(self.strip()).and_then(|b| self.gfx.scene(&b.sharp, &b.soft)).ok();
-            self.over_window = true;
+            self.here.photo = picture::photo(self.strip()).and_then(|b| self.gfx.scene(&b.sharp, &b.soft)).ok();
+            self.here.over_window = true;
         }
-        self.dock.slide.to = away as i32 as f32;
+        self.here.dock.slide.to = away as i32 as f32;
         if away {
-            (self.peek, self.peek_at, self.on_peek) = (None, None, false);
+            (self.here.peek, self.here.peek_at, self.here.on_peek) = (None, None, false);
             // A hidden window is not told that the mouse left it.
-            (self.on_pad, self.dock.hover.to, self.dock.pressed) = (false, 0.0, None);
+            (self.here.on_pad, self.here.dock.hover.to, self.here.dock.pressed) = (false, 0.0, None);
         } else {
             self.show_view(true);
         }
         self.place_pad();
         unsafe {
-            let _ = ShowWindow(self.pad, if away { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            let _ = ShowWindow(self.here.pad, if away { SW_HIDE } else { SW_SHOWNOACTIVATE });
         }
-        edge::watch(if away && !self.game { vec![self.zone()] } else { Vec::new() });
-        self.dirty = true;
+        if let Some(b) = &mut self.here.bar {
+            b.show(!self.here.full && !self.game);
+        }
+        self.here.dirty = true;
+    }
+
+    /// Keeps the glass live while the dock lies over a window.
+    fn watch_behind(&mut self, away: bool) {
+        let out = !away || self.here.dock.slide.x < 0.99;
+        if !self.settings.live || !self.here.covered || !out {
+            self.here.live = None;
+        } else if self.here.live.is_none() && self.here.surface.is_some() && !away {
+            match Live::new(&self.gfx, self.here.view, self.here.screen.all, self.strip()) {
+                Ok(l) => self.here.live = Some(l),
+                // Then a photo has to do.
+                Err(e) => log!("live glass: {e}"),
+            }
+        }
     }
 
     /// Off the screen while the dock is away, so it cannot slow a game down.
     fn show_view(&mut self, on: bool) {
-        if std::mem::replace(&mut self.shown, on) == on {
+        if std::mem::replace(&mut self.here.shown, on) == on {
             return;
         }
         unsafe {
-            let _ = ShowWindow(self.view, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            let _ = ShowWindow(self.here.view, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
             if on {
                 // The pad has to stay above the view.
-                for w in [self.view, self.pad] {
+                for w in [self.here.view, self.here.pad] {
                     let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             }
@@ -587,46 +814,46 @@ impl App {
     }
 
     fn timer(&self, id: usize, ms: u32) {
-        unsafe { SetTimer(Some(self.view), id, ms, None) };
+        unsafe { SetTimer(Some(self.here.view), id, ms, None) };
     }
 
     fn stop(&self, id: usize) {
         unsafe {
-            let _ = KillTimer(Some(self.view), id);
+            let _ = KillTimer(Some(self.here.view), id);
         }
     }
 
     fn mouse_at(&mut self, l: LPARAM) {
         let (at, strip) = (point(l), self.strip());
         let (x, y) = ((at.0 - strip.left) as f32, (at.1 - strip.top) as f32);
-        if !self.on_pad {
-            self.on_pad = true;
-            self.track(self.pad);
+        if !self.here.on_pad {
+            self.here.on_pad = true;
+            self.track(self.here.pad);
             if self.settings.bin {
                 let _ = self.jobs.send(Job::Bin);
             }
         }
-        if self.dock.hover.x < 0.02 {
-            self.dock.cursor.jump(x);
+        if self.here.dock.hover.x < 0.02 {
+            self.here.dock.cursor.jump(x);
         }
-        self.dock.cursor.to = x;
+        self.here.dock.cursor.to = x;
         self.stop(LEAVE);
         if !self.hidden() {
-            self.called = true;
-            self.dock.hover.to = 1.0;
+            self.here.called = true;
+            self.here.dock.hover.to = 1.0;
         }
-        self.dirty = true;
+        self.here.dirty = true;
 
-        let far = (at.0 - self.pressed_at.0).abs().max((at.1 - self.pressed_at.1).abs()) as f32 > 6.0 * self.dock.m.s;
-        if let Some(i) = self.dock.pressed.filter(|i| far && self.dock.items[*i].kind == Kind::App) {
-            self.dock.grab(i);
+        let far = (at.0 - self.here.pressed_at.0).abs().max((at.1 - self.here.pressed_at.1).abs()) as f32 > 6.0 * self.here.dock.m.s;
+        if let Some(i) = self.here.dock.pressed.filter(|i| far && self.here.dock.items[*i].kind == Kind::App) {
+            self.here.dock.grab(i);
             self.close_peek();
-            unsafe { SetCapture(self.pad) };
+            unsafe { SetCapture(self.here.pad) };
         }
-        if self.dock.drag.is_some() {
-            return self.dock.drag_to(x, y);
+        if self.here.dock.drag.is_some() {
+            return self.here.dock.drag_to(x, y);
         }
-        if self.dock.pressed.is_none() {
+        if self.here.dock.pressed.is_none() {
             self.aim();
         }
     }
@@ -640,24 +867,24 @@ impl App {
     }
 
     fn mouse_left(&mut self) {
-        if self.dock.drag.is_some() {
+        if self.here.dock.drag.is_some() {
             return;
         }
-        self.on_pad = false;
-        self.dock.pressed = None;
+        self.here.on_pad = false;
+        self.here.dock.pressed = None;
         // The cursor may be on its way to the windows above.
-        if self.peek.is_none() {
-            self.dock.hover.to = 0.0;
+        if self.here.peek.is_none() {
+            self.here.dock.hover.to = 0.0;
         }
         self.stop(PEEK);
-        self.peek_at = self.peek.as_ref().map(|p| p.of.clone());
+        self.here.peek_at = self.here.peek.as_ref().map(|p| p.of.clone());
         self.timer(LEAVE, STAY);
-        self.dirty = true;
+        self.here.dirty = true;
     }
 
     /// Lets go of the icon that was dragged.
     fn drop_icon(&mut self) {
-        if let Some(pins) = self.dock.release() {
+        if let Some(pins) = self.here.dock.release() {
             self.settings.pins = Some(pins);
             settings::save(&self.settings);
             self.refresh();
@@ -666,85 +893,85 @@ impl App {
         unsafe {
             let _ = ReleaseCapture();
             let _ = GetCursorPos(&mut p);
-            if !PtInRect(&self.pad_at, p).as_bool() {
+            if !PtInRect(&self.here.pad_at, p).as_bool() {
                 self.mouse_left();
             }
         }
-        self.dirty = true;
+        self.here.dirty = true;
     }
 
     // ------------------------------------------------- the windows of one app
 
     /// Looks which windows the cursor asks for.
     fn aim(&mut self) {
-        let item = self.dock.pointed().map(|i| &self.dock.items[i]);
+        let item = self.here.dock.pointed().map(|i| &self.here.dock.items[i]);
         let wanted = item.filter(|i| self.settings.previews && !i.windows.is_empty()).map(|i| i.pin.path.clone());
-        if wanted != self.peek_at {
-            self.peek_at = wanted;
-            self.timer(PEEK, if self.peek.is_some() { 90 } else { REST_ON_ICON });
+        if wanted != self.here.peek_at {
+            self.here.peek_at = wanted;
+            self.timer(PEEK, if self.here.peek.is_some() { 90 } else { REST_ON_ICON });
         }
     }
 
     fn show_peek(&mut self) {
-        let old = self.peek.take();
+        let old = self.here.peek.take();
         let first = old.is_none();
-        let i = self.peek_at.as_ref().and_then(|p| self.dock.items.iter().position(|i| i.kind == Kind::App && i.pin.path == *p));
-        if let Some(i) = i.filter(|_| !self.hidden() && self.dock.drag.is_none()) {
-            let (item, m, strip) = (&self.dock.items[i], self.dock.m, self.strip());
+        let i = self.here.peek_at.as_ref().and_then(|p| self.here.dock.items.iter().position(|i| i.kind == Kind::App && i.pin.path == *p));
+        if let Some(i) = i.filter(|_| !self.hidden() && self.here.dock.drag.is_none()) {
+            let (item, m, strip) = (&self.here.dock.items[i], self.here.dock.m, self.strip());
             let grown = m.margin + m.under + m.icon * (1.0 + self.settings.magnification);
             let place = Place {
-                x: strip.left + self.dock.spot(i).cx() as i32,
+                x: strip.left + self.here.dock.spot(i).cx() as i32,
                 bottom: strip.bottom - (grown.max(m.bar + m.margin) + 5.0 * m.s) as i32,
-                work: self.screen.work,
+                work: self.here.screen.work,
                 s: m.s,
             };
             let window = (PEEK_CLASS, self.instance);
             match Peek::new(&self.gfx, window, &item.pin.path, &item.windows, item.bitmap.clone(), &place, first) {
-                Ok(p) => self.peek = Some(p),
+                Ok(p) => self.here.peek = Some(p),
                 Err(e) => log!("windows of an app: {e}"),
             }
         }
         // The old one only goes when the new one is there, so nothing flickers.
-        if let (Some(new), Some(_)) = (&mut self.peek, &old) {
+        if let (Some(new), Some(_)) = (&mut self.here.peek, &old) {
             let theme = theme::get(&self.settings.theme);
             let _ = new.draw(&self.gfx, theme, 1.0 / 60.0);
         }
         drop(old);
-        self.on_peek = false;
-        self.dock.quiet = self.peek.is_some();
-        self.dirty = true;
+        self.here.on_peek = false;
+        self.here.dock.quiet = self.here.peek.is_some();
+        self.here.dirty = true;
     }
 
     /// Until the cursor points at another icon.
     fn close_peek(&mut self) {
         self.stop(PEEK);
-        self.peek = None;
-        (self.on_peek, self.dock.quiet) = (false, false);
+        self.here.peek = None;
+        (self.here.on_peek, self.here.dock.quiet) = (false, false);
     }
 
     fn handle_peek(&mut self, m: Msg) {
-        let Some(p) = &mut self.peek else { return };
+        let Some(p) = &mut self.here.peek else { return };
         let (window, at) = (p.window, point(m.l));
         match m.msg {
             WM_MOUSEMOVE => {
                 p.point(Some(at));
-                if !std::mem::replace(&mut self.on_peek, true) {
+                if !std::mem::replace(&mut self.here.on_peek, true) {
                     self.track(window);
                 }
                 self.stop(LEAVE);
                 self.stop(PEEK);
-                self.dock.hover.to = 1.0;
+                self.here.dock.hover.to = 1.0;
             }
             WM_MOUSELEAVE => {
                 p.point(None);
-                self.on_peek = false;
+                self.here.on_peek = false;
                 self.timer(LEAVE, STAY);
             }
             WM_LBUTTONUP | WM_MBUTTONUP => match p.hit(at.0, at.1) {
                 Some(Hit::Show(w)) if m.msg == WM_LBUTTONUP => {
                     apps::show(w);
                     self.close_peek();
-                    self.dock.hover.to = 0.0;
+                    self.here.dock.hover.to = 0.0;
                     self.timer(LEAVE, STAY);
                 }
                 Some(Hit::Show(w) | Hit::Close(w)) => apps::close(w),
@@ -752,7 +979,7 @@ impl App {
             },
             _ => {}
         }
-        self.dirty = true;
+        self.here.dirty = true;
     }
 
     /// Files were let go over the dock.
@@ -761,13 +988,13 @@ impl App {
         unsafe {
             let _ = GetCursorPos(&mut p);
         }
-        self.dock.cursor.to = (p.x - self.strip().left) as f32;
-        let at = self.dock.pointed();
-        if at.is_some_and(|i| self.dock.items[i].kind == Kind::Bin) {
+        self.here.dock.cursor.to = (p.x - self.strip().left) as f32;
+        let at = self.here.dock.pointed();
+        if at.is_some_and(|i| self.here.dock.items[i].kind == Kind::Bin) {
             return apps::recycle(files);
         }
-        let before = at.unwrap_or(self.dock.items.len());
-        let place = self.dock.items[..before].iter().filter(|i| i.kind == Kind::App && i.pinned).count();
+        let before = at.unwrap_or(self.here.dock.items.len());
+        let place = self.here.dock.items[..before].iter().filter(|i| i.kind == Kind::App && i.pinned).count();
         let pins = self.settings.pins.get_or_insert_default();
         for pin in files.iter().filter_map(|f| apps::pin_of(f)) {
             if !pins.iter().any(|p| p.path.eq_ignore_ascii_case(&pin.path)) {
@@ -782,48 +1009,60 @@ impl App {
 
     /// Looks at all windows again.
     fn refresh(&mut self) {
-        if self.dock.drag.is_some() {
+        if self.any(|p| p.dock.drag.is_some()) {
             // Not now: the row would change under the cursor.
-            return self.timer(REFRESH, 200);
+            return main_timer(REFRESH, 200);
         }
-        self.dock.show_bin = self.settings.bin;
         let open = apps::windows(&mut self.known);
         let pins = self.settings.pins.clone().unwrap_or_default();
-        let size = icon_size(&self.dock.m, &self.settings);
-        if size != self.icon_px {
-            self.icon_px = size;
-            self.dock.items.iter_mut().for_each(|i| i.asked = false);
-        }
-        for pin in self.dock.sync(&pins, &open) {
-            let _ = self.jobs.send(Job::Icon(pin, size));
-        }
-        self.dock.layout();
-        if let Some(p) = &self.peek {
-            let now = self.dock.items.iter().find(|i| i.pin.path == p.of).map(|i| i.windows.clone()).unwrap_or_default();
-            let (mut a, mut b) = (now.clone(), p.windows());
-            a.sort();
-            b.sort();
-            if a != b {
-                self.peek_at = (!now.is_empty()).then(|| p.of.clone());
-                self.show_peek();
+        let screens = std::iter::once(&self.here).chain(&self.others);
+        let size = screens.map(|p| icon_size(&p.dock.m, &self.settings)).max().unwrap_or(128);
+        let again = std::mem::replace(&mut self.icon_px, size) != size;
+        self.each(|a| {
+            let dock = &mut a.here.dock;
+            dock.show_bin = a.settings.bin;
+            if again {
+                dock.items.iter_mut().for_each(|i| i.asked = false);
             }
+            for pin in dock.sync(&pins, &open) {
+                let _ = a.jobs.send(Job::Icon(pin, size));
+            }
+            dock.layout();
+            if let Some(p) = &a.here.peek {
+                let now = a.here.dock.items.iter().find(|i| i.pin.path == p.of).map(|i| i.windows.clone()).unwrap_or_default();
+                let (mut new, mut old) = (now, p.windows());
+                new.sort();
+                old.sort();
+                if new != old {
+                    a.here.peek_at = (!new.is_empty()).then(|| p.of.clone());
+                    a.show_peek();
+                }
+            }
+        });
+        if self.settings.replace_taskbar {
+            taskbar::keep_away();
         }
         self.check_cover();
     }
 
-    /// Looks whether the dock is in the way of something.
+    /// Looks whether a dock is in the way of something.
     fn check_cover(&mut self) {
-        let (strip, m) = (self.strip(), self.dock.m);
-        // Where it lies when it is out, even if it is away now.
-        let place = RECT {
-            left: strip.left + self.dock.bar.x as i32,
-            right: strip.left + self.dock.bar.right() as i32,
-            top: strip.bottom - (m.bar + m.margin) as i32,
-            bottom: strip.bottom,
-        };
-        self.covered = apps::covered(&place);
-        self.full = apps::full_screen(&self.screen.all);
         self.game = apps::game();
+        self.each(|a| {
+            let (strip, m, bar) = (a.strip(), a.here.dock.m, a.here.dock.bar);
+            // Where it lies when it is out, even if it is away now.
+            let place = RECT {
+                left: strip.left + bar.x as i32,
+                right: strip.left + bar.right() as i32,
+                top: strip.bottom - (m.bar + m.margin) as i32,
+                bottom: strip.bottom,
+            };
+            a.here.covered = apps::covered(&place);
+            a.here.full = apps::full_screen(&a.here.screen.all);
+            a.show_or_hide();
+        });
+        self.watch_edges();
+        self.fill_bars();
         unsafe {
             // The window in front is also watched while it moves. Only its
             // thread: all of them would wake the dock too often.
@@ -833,18 +1072,31 @@ impl App {
                     let _ = UnhookWinEvent(h);
                 }
                 if thread != 0 {
-                    let (e, flags) = (EVENT_OBJECT_LOCATIONCHANGE, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-                    self.front_hook = Some((thread, SetWinEventHook(e, e, None, Some(on_event), 0, thread, flags)));
+                    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                    let (from, to) = (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE);
+                    self.front_hook = Some((thread, SetWinEventHook(from, to, None, Some(on_event), 0, thread, flags)));
                 }
             }
         }
-        self.show_or_hide();
+    }
+
+    /// Waits for the cursor at the edge of each screen where the dock is away.
+    fn watch_edges(&mut self) {
+        let (mut zones, mut views) = (Vec::new(), Vec::new());
+        self.each(|a| {
+            if a.hidden() && !a.game {
+                zones.push(a.zone());
+                views.push(a.here.view.0 as isize);
+            }
+        });
+        self.waiting = views;
+        edge::watch(zones);
     }
 
     fn click(&mut self, i: usize) {
         // The order of the windows may be a moment old.
         let open = apps::windows(&mut self.known);
-        let item = &self.dock.items[i];
+        let item = &self.here.dock.items[i];
         match item.kind {
             Kind::Moon => return press_windows_key(),
             Kind::Bin => return apps::open(apps::BIN),
@@ -862,8 +1114,8 @@ impl App {
     }
 
     fn open(&mut self, i: usize) {
-        apps::open(&self.dock.items[i].pin.path);
-        self.dock.start_hop(i);
+        apps::open(&self.here.dock.items[i].pin.path);
+        self.here.dock.start_hop(i);
     }
 
     fn menu(&mut self, i: Option<usize>, x: i32, y: i32) {
@@ -873,10 +1125,11 @@ impl App {
         const SETTINGS: usize = 4;
         const QUIT: usize = 5;
         const EMPTY: usize = 6;
+        const TASKBAR: usize = 7;
         const WINDOW: usize = 100;
         self.close_peek();
-        let bin = i.is_some_and(|i| self.dock.items[i].kind == Kind::Bin);
-        let item = i.map(|i| &self.dock.items[i]).filter(|i| i.kind == Kind::App);
+        let bin = i.is_some_and(|i| self.here.dock.items[i].kind == Kind::Bin);
+        let item = i.map(|i| &self.here.dock.items[i]).filter(|i| i.kind == Kind::App);
         let chosen = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let add = |id: usize, text: &str| {
@@ -903,40 +1156,44 @@ impl App {
                 }
             } else if bin {
                 add(OPEN, "Open");
-                if self.dock.bin_full {
+                if self.here.dock.bin_full {
                     add(EMPTY, "Empty Recycle Bin...");
                 }
             } else {
+                if self.settings.replace_taskbar {
+                    add(TASKBAR, "Show the taskbar for a moment");
+                }
                 add(SETTINGS, "LwkDock settings");
                 line();
                 add(QUIT, "Quit LwkDock");
             }
             let before = GetForegroundWindow();
             // Without this, a click elsewhere would not close the menu.
-            let _ = SetForegroundWindow(self.pad);
+            let _ = SetForegroundWindow(self.here.pad);
             let flags = TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_RIGHTBUTTON;
-            let chosen = TrackPopupMenu(menu, flags, x, y, None, self.pad, None).0 as usize;
+            let chosen = TrackPopupMenu(menu, flags, x, y, None, self.here.pad, None).0 as usize;
             let _ = DestroyMenu(menu);
             if chosen == 0 || chosen == KEEP {
                 let _ = SetForegroundWindow(before);
             }
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
-            if !PtInRect(&self.pad_at, p).as_bool() {
+            if !PtInRect(&self.here.pad_at, p).as_bool() {
                 self.mouse_left();
             }
             chosen
         };
         match (chosen, i) {
             (SETTINGS, _) => self.open_settings(),
+            (TASKBAR, _) => taskbar::lend(),
             (QUIT, _) => self.quit = true,
             (OPEN, _) if bin => apps::open(apps::BIN),
             (EMPTY, _) => apps::empty_bin(),
             (OPEN, Some(i)) => self.open(i),
             (KEEP, Some(i)) => self.keep(i),
-            (CLOSE, Some(i)) => self.dock.items[i].windows.iter().for_each(|w| apps::close(*w)),
+            (CLOSE, Some(i)) => self.here.dock.items[i].windows.iter().for_each(|w| apps::close(*w)),
             (n, Some(i)) if n >= WINDOW => {
-                if let Some(w) = self.dock.items[i].windows.get(n - WINDOW) {
+                if let Some(w) = self.here.dock.items[i].windows.get(n - WINDOW) {
                     apps::show(*w);
                 }
             }
@@ -946,7 +1203,7 @@ impl App {
 
     /// Pins an app, or no longer.
     fn keep(&mut self, i: usize) {
-        let item = &self.dock.items[i];
+        let item = &self.here.dock.items[i];
         let (pin, pinned) = (item.pin.clone(), item.pinned);
         let pins = self.settings.pins.get_or_insert_default();
         if pinned {
@@ -960,8 +1217,8 @@ impl App {
 
     fn open_settings(&mut self) {
         if self.prefs.is_none() {
-            let dock = (self.dock.m.bar + self.dock.m.margin).ceil() as i32;
-            match Prefs::new(PREFS_CLASS, self.instance, self.screen.scale, self.screen.work, dock) {
+            let dock = (self.here.dock.m.bar + self.here.dock.m.margin).ceil() as i32;
+            match Prefs::new(PREFS_CLASS, self.instance, self.here.screen.scale, self.here.screen.work, dock) {
                 Ok(p) => self.prefs = Some(p),
                 Err(e) => log!("settings: {e}"),
             }
@@ -974,43 +1231,67 @@ impl App {
     // ------------------------------------------------------------ what happened
 
     fn handle(&mut self, m: Msg) {
-        let window = hwnd(m.window);
+        let mut window = hwnd(m.window);
+        if m.msg == WM_EDGE {
+            self.each(|a| a.stop(DWELL));
+            let Some(view) = m.w.0.checked_sub(1).and_then(|i| self.waiting.get(i)) else { return };
+            window = hwnd(*view);
+        }
+        match self.others.iter().position(|p| p.owns(window)) {
+            Some(i) => {
+                std::mem::swap(&mut self.here, &mut self.others[i]);
+                self.handle_here(m, window);
+                std::mem::swap(&mut self.here, &mut self.others[i]);
+            }
+            None => self.handle_here(m, window),
+        }
+    }
+
+    fn handle_here(&mut self, m: Msg, window: HWND) {
         if self.prefs.as_ref().is_some_and(|p| p.window == window) {
             return self.handle_prefs(m);
         }
-        if self.peek.as_ref().is_some_and(|p| p.window == window) {
+        if self.here.peek.as_ref().is_some_and(|p| p.window == window) {
             return self.handle_peek(m);
+        }
+        if self.here.bar.as_ref().is_some_and(|b| b.window == window) {
+            return self.handle_bar(m);
+        }
+        if m.msg == NEW_TASKBAR.get() {
+            taskbar::hide_again();
+            self.refit = true;
+            return;
         }
         match m.msg {
             WM_MOUSEMOVE => self.mouse_at(m.l),
             WM_MOUSELEAVE => self.mouse_left(),
             WM_LBUTTONDOWN if !self.hidden() => {
                 self.mouse_at(m.l);
-                self.pressed_at = point(m.l);
-                self.dock.pressed = self.dock.pointed();
+                self.here.pressed_at = point(m.l);
+                self.here.dock.pressed = self.here.dock.pointed();
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED if self.dock.drag.is_some() => self.drop_icon(),
+            WM_LBUTTONUP | WM_CAPTURECHANGED if self.here.dock.drag.is_some() => self.drop_icon(),
             WM_DROPFILES => {
                 let files = apps::dropped_files(m.w);
                 self.dropped(files);
             }
             WM_LBUTTONUP => {
-                self.dirty = true;
-                if let Some(i) = self.dock.pressed.take()
-                    && self.dock.pointed() == Some(i)
+                self.here.dirty = true;
+                if let Some(i) = self.here.dock.pressed.take()
+                    && self.here.dock.pointed() == Some(i)
                 {
                     self.close_peek();
                     self.click(i);
                 }
             }
             WM_MBUTTONUP if !self.hidden() => {
-                if let Some(i) = self.dock.pointed().filter(|i| self.dock.items[*i].kind == Kind::App) {
+                if let Some(i) = self.here.dock.pointed().filter(|i| self.here.dock.items[*i].kind == Kind::App) {
                     self.open(i);
                 }
             }
             WM_RBUTTONUP if !self.hidden() => {
                 self.mouse_at(m.l);
-                self.menu(self.dock.pointed(), m.l.0 as i16 as i32, self.pad_at.top - 4);
+                self.menu(self.here.dock.pointed(), m.l.0 as i16 as i32, self.here.pad_at.top - 4);
             }
             WM_TIMER => {
                 self.stop(m.w.0);
@@ -1024,62 +1305,60 @@ impl App {
                         self.check_cover();
                     }
                     DWELL if self.hidden() => {
-                        self.called = true;
+                        self.here.called = true;
                         self.check_cover();
                         // Goes away again if the cursor never comes to it.
                         self.timer(LEAVE, STAY_AT_FIRST);
                     }
-                    PEEK if !self.on_peek => self.show_peek(),
-                    LEAVE if !self.on_pad && !self.on_peek => {
+                    PEEK if !self.here.on_peek => self.show_peek(),
+                    LEAVE if !self.here.on_pad && !self.here.on_peek => {
                         let mut p = POINT::default();
                         unsafe {
                             let _ = GetCursorPos(&mut p);
                         }
                         // Also while a file is dragged there: then no message
                         // tells that the cursor is on the dock.
-                        let there = !self.hidden() && unsafe { PtInRect(&self.pad_at, p).as_bool() };
+                        let there = !self.hidden() && unsafe { PtInRect(&self.here.pad_at, p).as_bool() };
                         if there || self.zone().has(p) {
                             self.timer(LEAVE, STAY);
                         } else {
-                            self.called = false;
+                            self.here.called = false;
                             self.close_peek();
-                            (self.peek_at, self.dock.hover.to) = (None, 0.0);
+                            (self.here.peek_at, self.here.dock.hover.to) = (None, 0.0);
                             self.check_cover();
                         }
                     }
-                    WALLPAPER => {
-                        let _ = self.jobs.send(Job::Wallpaper(self.screen.all, self.strip()));
-                    }
+                    WALLPAPER => self.each(Self::ask_wallpaper),
+                    TICK => self.tick(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
                 }
             }
             WM_DONE => self.collect(),
-            WM_EDGE if m.w.0 > 0 && self.hidden() => self.timer(DWELL, REST_ON_EDGE),
-            WM_EDGE => self.stop(DWELL),
+            WM_EDGE if self.hidden() => self.timer(DWELL, REST_ON_EDGE),
+            WM_SOUND => self.fill_bars(),
+            // Also after sleep, when the clock is behind.
+            WM_POWERBROADCAST if window.0 as isize == VIEW.get() => self.tick(),
             WM_BIN if self.settings.bin => {
                 let _ = self.jobs.send(Job::Bin);
             }
             WM_SETTINGS => self.open_settings(),
             WM_QUIT_DOCK => self.quit = true,
-            WM_SETTINGCHANGE if window == self.view => {
+            WM_SETTINGCHANGE if window.0 as isize == VIEW.get() => {
                 if m.w.0 == SPI_SETDESKWALLPAPER.0 as usize {
-                    self.timer(WALLPAPER, 600);
-                } else if Screen::main() != self.screen {
-                    self.new_screen();
+                    main_timer(WALLPAPER, 600);
+                } else {
+                    let now = Screen::list(self.settings.everywhere);
+                    let same = now.len() == self.others.len() + 1 && now.iter().all(|s| self.any(|p| p.screen == *s));
+                    self.refit |= !same;
                 }
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED if window == self.view => self.new_screen(),
+            WM_DISPLAYCHANGE | WM_DPICHANGED if window.0 as isize == VIEW.get() => {
+                self.refit = true;
+                main_timer(WALLPAPER, 600);
+            }
             _ => {}
         }
-    }
-
-    fn new_screen(&mut self) {
-        if let Err(e) = self.fit_screen() {
-            self.lost(e);
-        }
-        self.timer(WALLPAPER, 600);
-        self.refresh();
     }
 
     fn handle_prefs(&mut self, m: Msg) {
@@ -1094,15 +1373,10 @@ impl App {
             Action::Nothing => {}
             Action::Quit => self.quit = true,
             Action::Changed => {
-                if let Err(e) = self.fit_screen() {
-                    self.lost(e);
-                }
-                if icon_size(&self.dock.m, &self.settings) != self.icon_px || self.dock.show_bin != self.settings.bin {
-                    self.refresh();
-                }
-                self.show_or_hide();
+                self.apply_taskbar();
+                self.fit_all();
                 // Not on every step of a slider.
-                self.timer(SAVE, 500);
+                main_timer(SAVE, 500);
             }
         }
     }
@@ -1111,26 +1385,31 @@ impl App {
     fn collect(&mut self) {
         while let Ok(done) = self.done.try_recv() {
             match done {
-                Done::Icon(path, image, name) => {
-                    let Some(surface) = &self.surface else { continue };
-                    for item in self.dock.items.iter_mut().filter(|i| i.kind == Kind::App && i.pin.path == path) {
+                Done::Icon(path, image, name) => self.each(|a| {
+                    let p = &mut a.here;
+                    let Some(surface) = &p.surface else { return };
+                    for item in p.dock.items.iter_mut().filter(|i| i.kind == Kind::App && i.pin.path == path) {
                         item.bitmap = image.as_ref().and_then(|i| surface.bitmap(i).ok());
                         if item.pin.name.is_empty() {
                             item.pin.name = name.clone();
                         }
                     }
+                }),
+                Done::Wallpaper(b, strip) => self.each(|a| a.take_wallpaper(&b, strip)),
+                Done::Bin(full) => self.each(|a| a.here.dock.bin_full = full),
+                Done::Status(s) => {
+                    self.status = s;
+                    self.fill_bars();
                 }
-                // Skipped if the dock has another size by now.
-                Done::Wallpaper(b, strip) if strip == self.strip() => match self.gfx.scene(&b.sharp, &b.soft) {
-                    Ok(s) => self.wall = Some(s),
-                    Err(e) => log!("wallpaper: {e}"),
-                },
-                Done::Wallpaper(..) => {}
-                Done::Bin(full) => self.dock.bin_full = full,
             }
-            self.dirty = true;
+            self.each(|a| a.here.dirty = true);
         }
     }
+}
+
+/// A timer that is not about one screen.
+fn main_timer(id: usize, ms: u32) {
+    unsafe { SetTimer(Some(hwnd(VIEW.get())), id, ms, None) };
 }
 
 /// The place in a mouse message, on the screen.

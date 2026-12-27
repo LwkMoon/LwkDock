@@ -63,6 +63,14 @@ pub struct Settings {
     pub previews: bool,
     /// The Recycle Bin at the end of the dock.
     pub bin: bool,
+    /// What moves behind the glass is seen in it. Else it is a photo.
+    pub live: bool,
+    /// A dock on every screen, and not only on the main one.
+    pub everywhere: bool,
+    /// A bar at the top of the screen, with the app in front and the time.
+    pub menu_bar: bool,
+    /// The taskbar of Windows is away while LwkDock runs.
+    pub replace_taskbar: bool,
     /// Nothing here yet: take over what is pinned to the taskbar.
     pub pins: Option<Vec<Pin>>,
 }
@@ -79,6 +87,10 @@ impl Default for Settings {
             tiles: false,
             previews: true,
             bin: true,
+            live: true,
+            everywhere: true,
+            menu_bar: false,
+            replace_taskbar: false,
             pins: None,
         }
     }

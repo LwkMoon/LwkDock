@@ -61,6 +61,19 @@ pub enum Align {
     Right,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Face {
+    Normal,
+    Bold,
+    Symbols,
+}
+
+impl From<bool> for Face {
+    fn from(bold: bool) -> Self {
+        if bold { Face::Bold } else { Face::Normal }
+    }
+}
+
 /// The constants of glass.hlsl, in the same order.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -82,19 +95,34 @@ pub struct Glass {
 /// What lies behind the glass, on the graphics card.
 pub struct Scene([Option<ID3D11ShaderResourceView>; 2]);
 
+impl Scene {
+    pub fn of(sharp: &Target, soft: &Target) -> Self {
+        Self([Some(sharp.view.clone()), Some(soft.view.clone())])
+    }
+}
+
+/// A picture on the graphics card that can be drawn on, and looked at.
+pub struct Target {
+    pub texture: ID3D11Texture2D,
+    size: (f32, f32),
+    view: ID3D11ShaderResourceView,
+    to: ID3D11RenderTargetView,
+}
+
 pub struct Gfx {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
     dxgi: IDXGIFactory2,
     d2d_device: ID2D1Device,
     composition: IDCompositionDevice,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    soften: ID3D11PixelShader,
     constants: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     write: IDWriteFactory,
     font: HSTRING,
-    formats: RefCell<HashMap<(u32, bool, Align), IDWriteTextFormat>>,
+    formats: RefCell<HashMap<(u32, Face, Align), IDWriteTextFormat>>,
     moon: ID2D1PathGeometry,
 }
 
@@ -127,9 +155,11 @@ impl Gfx {
             let _ = dxgi_device.SetMaximumFrameLatency(1);
             let dxgi: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
 
-            let (mut vertex, mut pixel, mut constants, mut sampler) = (None, None, None, None);
+            let (mut vertex, mut pixel, mut soften) = (None, None, None);
+            let (mut constants, mut sampler) = (None, None);
             device.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/glass_vs.cso")), None, Some(&mut vertex))?;
             device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/glass_ps.cso")), None, Some(&mut pixel))?;
+            device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/soften_ps.cso")), None, Some(&mut soften))?;
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<Glass>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -154,6 +184,7 @@ impl Gfx {
                 composition: DCompositionCreateDevice(&dxgi_device)?,
                 vertex: vertex.ok_or(E_FAIL)?,
                 pixel: pixel.ok_or(E_FAIL)?,
+                soften: soften.ok_or(E_FAIL)?,
                 constants: constants.ok_or(E_FAIL)?,
                 sampler: sampler.ok_or(E_FAIL)?,
                 font: pick_font(&write),
@@ -192,15 +223,67 @@ impl Gfx {
         Ok(Scene([Some(self.texture(sharp)?), Some(self.texture(soft)?)]))
     }
 
-    fn format(&self, size: f32, bold: bool, align: Align) -> Result<IDWriteTextFormat> {
-        let key = ((size * 10.0) as u32, bold, align);
+    pub fn target(&self, width: u32, height: u32) -> Result<Target> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let (mut texture, mut view, mut to) = (None, None, None);
+        unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.ok_or(E_FAIL)?;
+            self.device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            self.device.CreateRenderTargetView(&texture, None, Some(&mut to))?;
+            Ok(Target { texture, size: (width as f32, height as f32), view: view.ok_or(E_FAIL)?, to: to.ok_or(E_FAIL)? })
+        }
+    }
+
+    /// Blurs from left to right while it gets smaller, or from top to bottom.
+    pub fn soften(&self, from: &Target, to: &Target, down: bool) {
+        let (w, h) = to.size;
+        let slab = if down { [0.0, 1.0 / h, 0.0, 0.0] } else { [1.0 / w, 0.0, 0.0, 0.25 / h] };
+        self.cover(&to.to, &self.soften, &Glass { view: [w, h], slab, ..Default::default() }, &[Some(from.view.clone())]);
+    }
+
+    /// Runs a shader for every pixel.
+    fn cover(&self, to: &ID3D11RenderTargetView, shader: &ID3D11PixelShader, values: &Glass, from: &[Option<ID3D11ShaderResourceView>]) {
+        unsafe {
+            let c = &self.context;
+            c.UpdateSubresource(&self.constants, 0, None, values as *const _ as _, 0, 0);
+            c.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
+            let port = D3D11_VIEWPORT { Width: values.view[0], Height: values.view[1], MaxDepth: 1.0, ..Default::default() };
+            c.RSSetViewports(Some(&[port]));
+            c.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.IASetInputLayout(None);
+            c.VSSetShader(&self.vertex, None);
+            c.PSSetShader(shader, None);
+            c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.PSSetShaderResources(0, Some(from));
+            c.Draw(3, 0);
+            c.OMSetRenderTargets(None, None);
+            // What was drawn on may be looked at next, and the other way round.
+            c.PSSetShaderResources(0, Some(&[None, None]));
+        }
+    }
+
+    fn format(&self, size: f32, face: Face, align: Align) -> Result<IDWriteTextFormat> {
+        let key = ((size * 10.0) as u32, face, align);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Ok(f.clone());
         }
         unsafe {
-            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            // In Windows 10 and 11.
+            let symbols = HSTRING::from("Segoe MDL2 Assets");
+            let weight = if face == Face::Bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             let f = self.write.CreateTextFormat(
-                &self.font,
+                if face == Face::Symbols { &symbols } else { &self.font },
                 None,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -226,7 +309,7 @@ impl Gfx {
     pub fn text_width(&self, text: &str, size: f32, bold: bool) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let measure = || unsafe {
-            let layout = self.write.CreateTextLayout(&wide, &self.format(size, bold, Align::Left)?, 10_000.0, 100.0)?;
+            let layout = self.write.CreateTextLayout(&wide, &self.format(size, bold.into(), Align::Left)?, 10_000.0, 100.0)?;
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
             Result::Ok(m.width)
@@ -300,19 +383,7 @@ impl Surface {
     }
 
     pub fn memory(gfx: &Gfx, width: u32, height: u32) -> Result<Self> {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            ..Default::default()
-        };
-        let mut texture = None;
-        unsafe { gfx.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
-        Self::new(gfx, texture.ok_or(E_FAIL)?, width, height, None, None)
+        Self::new(gfx, gfx.target(width, height)?.texture, width, height, None, None)
     }
 
     fn new(
@@ -348,26 +419,7 @@ impl Surface {
     }
 
     pub fn glass(&self, gfx: &Gfx, glass: &Glass, scene: &Scene) {
-        unsafe {
-            let c = &gfx.context;
-            c.UpdateSubresource(&gfx.constants, 0, None, glass as *const _ as _, 0, 0);
-            c.OMSetRenderTargets(Some(&[Some(self.view.clone())]), None);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: self.width as f32,
-                Height: self.height as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            }]));
-            c.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.IASetInputLayout(None);
-            c.VSSetShader(&gfx.vertex, None);
-            c.PSSetShader(&gfx.pixel, None);
-            c.PSSetConstantBuffers(0, Some(&[Some(gfx.constants.clone())]));
-            c.PSSetSamplers(0, Some(&[Some(gfx.sampler.clone())]));
-            c.PSSetShaderResources(0, Some(&scene.0));
-            c.Draw(3, 0);
-            c.OMSetRenderTargets(None, None);
-        }
+        gfx.cover(&self.view, &gfx.pixel, glass, &scene.0);
     }
 
     /// Everything that Direct2D draws, in one go.
@@ -469,8 +521,17 @@ impl Canvas<'_> {
     }
 
     pub fn text(&self, text: &str, r: Rect, size: f32, bold: bool, align: Align, c: Color) {
+        self.write(text, r, size, bold.into(), align, c);
+    }
+
+    /// A character of the symbol font, in the middle.
+    pub fn symbol(&self, text: &str, r: Rect, size: f32, c: Color) {
+        self.write(text, r, size, Face::Symbols, Align::Center, c);
+    }
+
+    fn write(&self, text: &str, r: Rect, size: f32, face: Face, align: Align, c: Color) {
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let Ok(format) = self.gfx.format(size, bold, align) else { return };
+        let Ok(format) = self.gfx.format(size, face, align) else { return };
         unsafe {
             let target: &ID2D1RenderTarget = &self.surface.context;
             target.DrawText(&wide, &format, &r.d2d(), self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);

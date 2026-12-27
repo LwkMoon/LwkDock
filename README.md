@@ -6,12 +6,22 @@ A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native
 
 ## What it does
 
-- Bends and blurs your wallpaper through real glass, with a bright rim and a light that follows the cursor
+- Bends and blurs what is behind it through real glass, with a bright rim and a light that follows the cursor. Over a window the glass is live.
 - Icons swell under the cursor, and hop while an app starts
 - Starts with the apps you pinned to the taskbar, and adds whatever else is open
 - Slides away as soon as a window covers it, like LwkNotch; push the cursor against the very bottom of the screen to call it back
+- Shows live previews of an app's windows when you rest on its icon
+- Lets you drag icons to reorder them, pull them off to remove them, and drop apps or folders in to add them
+- Has the Recycle Bin at its end: drop files on it, or right-click to empty it
+- Shows up on every screen
 - Comes in small, medium and large
-- Leaves the Windows taskbar alone
+
+Two things are off until you want them:
+
+- **Menu bar**: a strip of glass at the top with the app in front, network, volume, battery and time. The middle stays free for LwkNotch.
+- **Replace the taskbar**: puts the Windows taskbar away while LwkDock runs. It comes back when LwkDock quits, also after a crash.
+
+![The menu bar](docs/menu-bar.png)
 
 ## Themes
 
@@ -22,7 +32,7 @@ A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native
 
 ![The dock in the Clear theme](docs/clear.png)
 
-![The settings window](docs/settings.png)
+![The settings window](docs/settings.png) ![Its second page](docs/settings-dock.png)
 
 Switch between them in the settings: right-click the moon, or start `lwkdock.exe` again.
 
@@ -32,16 +42,22 @@ Switch between them in the settings: right-click the moon, or start `lwkdock.exe
 |---|---|
 | Click an app | Opens it, brings it to the front, or minimises it. With several windows, each click shows the next one. |
 | Middle-click an app | New window |
+| Rest on an app | Its windows as live pictures: click one to show it, or its cross to close it |
+| Drag an app | Moves it. Pull it up and off the dock to remove it, or drag an open app over the line to keep it. |
+| Drop a file | Apps, shortcuts and folders are added. On the Recycle Bin, files are thrown away. |
 | Right-click an app | Its windows, new window, keep in or remove from the dock, close |
 | Click the moon | Windows Start menu |
-| Right-click the moon | Settings, quit |
+| Right-click the moon | Settings, quit, and the taskbar for a moment if it is put away |
+| Click the moon in the menu bar | Start menu, Task Manager, settings, lock, sleep, restart, shut down |
+| Scroll over the volume | Louder or quieter |
 
 Settings are kept in `%APPDATA%\LwkDock\settings.json`.
 
 ## Good to know
 
-- It lives on the main screen only.
-- Over an open window, the glass shows a photo of it taken as the dock comes up, so what moves behind it stands still in the glass.
+- While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
+- Live glass needs Windows 10 version 2004 or newer. Before that, it is the photo too.
+- With the taskbar put away, the icons next to the clock are behind the small arrow in the menu bar.
 - `lwkdock --quit` closes a running dock.
 
 ## Build it
@@ -58,7 +74,7 @@ cargo build --release
 lwkdock --shot out.png gold-moon 0.5
 ```
 
-The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, and `settings` the settings window.
+The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, and `bar` the menu bar.
 
 ## License
 

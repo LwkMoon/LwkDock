@@ -1,11 +1,12 @@
-//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | rest] [key=value ...]`
+//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | rest] [key=value ...]`
 //! draws the dock into a picture, without showing anything on the screen.
 
 use crate::app::{Screen, icon_size};
 use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
 use crate::settings::{self, Settings, Size};
-use crate::{apps, picture, prefs, theme};
+use crate::status::{Network, Status};
+use crate::{apps, bar, picture, prefs, theme};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::core::Result;
@@ -33,6 +34,24 @@ pub fn take(args: &[String]) -> Result<()> {
         let to = Surface::memory(&gfx, (prefs::WIDTH * screen.scale) as u32, (prefs::HEIGHT * screen.scale) as u32)?;
         let state = prefs::State::on((what == "settings2") as usize);
         prefs::paint(&gfx, &to, screen.scale, &s, &state)?;
+        return picture::save_png(&to.read(&gfx)?, out);
+    }
+
+    if what == "bar" {
+        // Made up, so the picture tells nothing about this PC.
+        let shown = bar::Shown {
+            app: "Notepad".into(),
+            title: "Ideas for the weekend.txt".into(),
+            status: Status { network: Network::Wifi(70), battery: Some((82, false)) },
+            volume: Some(0.5),
+            clock: "Sun 27 Dec   21:04".into(),
+            tray: true,
+        };
+        let strip = RECT { bottom: screen.all.top + (34.0 * screen.scale) as i32, ..screen.all };
+        let back = picture::wallpaper(screen.all, strip);
+        let to = Surface::memory(&gfx, back.sharp.width, back.sharp.height)?;
+        let scene = gfx.scene(&back.sharp, &back.soft)?;
+        bar::sample(&gfx, &to, screen.scale, &shown, (&scene, picture::bright(&back.soft)), theme::get(&s.theme), s.glass)?;
         return picture::save_png(&to.read(&gfx)?, out);
     }
 

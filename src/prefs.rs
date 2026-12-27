@@ -25,7 +25,11 @@ pub enum Control {
     Labels,
     Tiles,
     Previews,
+    Live,
     Bin,
+    Everywhere,
+    MenuBar,
+    Taskbar,
     Autostart,
     Quit,
 }
@@ -45,7 +49,21 @@ const LOOK: [Control; 12] = [
     Tiles,
     Quit,
 ];
-const DOCK: [Control; 9] = [Page(0), Page(1), When(Hide::Smart), When(Hide::Never), When(Hide::Always), Previews, Bin, Autostart, Quit];
+const DOCK: [Control; 13] = [
+    Page(0),
+    Page(1),
+    When(Hide::Smart),
+    When(Hide::Never),
+    When(Hide::Always),
+    Previews,
+    Live,
+    Bin,
+    Everywhere,
+    MenuBar,
+    Taskbar,
+    Autostart,
+    Quit,
+];
 
 fn all(page: usize) -> &'static [Control] {
     if page == 0 { &LOOK } else { &DOCK }
@@ -53,7 +71,7 @@ fn all(page: usize) -> &'static [Control] {
 
 /// The rows with a switch: where the card is, and what is in it.
 const LOOK_SWITCHES: (f32, &[Control]) = (388.0, &[Labels, Tiles]);
-const DOCK_SWITCHES: (f32, &[Control]) = (THEMES_TOP + ROW, &[Previews, Bin, Autostart]);
+const DOCK_SWITCHES: (f32, &[Control]) = (THEMES_TOP + ROW, &[Previews, Live, Bin, Everywhere, MenuBar, Taskbar, Autostart]);
 
 const LEFT: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * LEFT;
@@ -264,7 +282,11 @@ impl Prefs {
             Labels => settings.labels = !settings.labels,
             Tiles => settings.tiles = !settings.tiles,
             Previews => settings.previews = !settings.previews,
+            Live => settings.live = !settings.live,
             Bin => settings.bin = !settings.bin,
+            Everywhere => settings.everywhere = !settings.everywhere,
+            MenuBar => settings.menu_bar = !settings.menu_bar,
+            Taskbar => settings.replace_taskbar = !settings.replace_taskbar,
             Autostart => {
                 autostart::set_enabled(!self.state.autostart);
                 self.state.autostart = autostart::is_enabled();
@@ -320,7 +342,11 @@ fn title(c: Control) -> (&'static str, &'static str) {
         Labels => ("App names", "Shown above the icon you point at"),
         Tiles => ("Icon tiles", "Gives all icons the same shape"),
         Previews => ("Window previews", "Live, above the icon you rest on"),
+        Live => ("Live glass", "Shows what moves behind the dock"),
         Bin => ("Recycle Bin", "At the end of the dock"),
+        Everywhere => ("On every screen", "Not only on the main one"),
+        MenuBar => ("Menu bar", "At the top: app, network and time"),
+        Taskbar => ("Replace the taskbar", "It comes back when LwkDock quits"),
         Autostart => ("Start with Windows", ""),
         _ => ("", ""),
     }
@@ -423,7 +449,11 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
                 Labels => settings.labels,
                 Tiles => settings.tiles,
                 Previews => settings.previews,
+                Live => settings.live,
                 Bin => settings.bin,
+                Everywhere => settings.everywhere,
+                MenuBar => settings.menu_bar,
+                Taskbar => settings.replace_taskbar,
                 _ => state.autostart,
             };
             let (r, (name, hint)) = (area(control), title(control));

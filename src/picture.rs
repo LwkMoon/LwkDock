@@ -31,6 +31,13 @@ pub fn high(r: &RECT) -> i32 {
     r.bottom - r.top
 }
 
+/// Whether dark letters are easier to read on it than white ones.
+pub fn bright(img: &Image) -> bool {
+    let light = |p: &[u8; 4]| p[0] as u64 * 7 + p[1] as u64 * 72 + p[2] as u64 * 21;
+    let all = img.pixels.as_chunks::<4>().0;
+    all.iter().map(light).sum::<u64>() / (all.len() as u64).max(1) > 155 * 100
+}
+
 /// The part `strip` of the wallpaper on the screen `monitor`.
 pub fn wallpaper(monitor: RECT, strip: RECT) -> Backdrop {
     let mut sharp = Image { width: wide(&strip) as u32, height: high(&strip) as u32, pixels: Vec::new() };

@@ -65,6 +65,7 @@ fn main() {
     let src = fs::read("src/glass.hlsl").unwrap();
     fs::write(out.join("glass_vs.cso"), shader(&src, "cover", "vs_4_0")).unwrap();
     fs::write(out.join("glass_ps.cso"), shader(&src, "glass", "ps_4_0")).unwrap();
+    fs::write(out.join("soften_ps.cso"), shader(&src, "soften", "ps_4_0")).unwrap();
 
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let comma = format!("{},0", version.replace('.', ","));
