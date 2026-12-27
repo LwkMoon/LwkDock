@@ -7,6 +7,7 @@ mod app;
 mod apps;
 mod autostart;
 mod dock;
+mod edge;
 mod gfx;
 mod motion;
 mod picture;
@@ -39,7 +40,10 @@ fn main() {
         return;
     }
     // Only one dock at a time. Opening it again shows the settings.
-    let _only = unsafe { CreateMutexW(std::ptr::null(), true.into(), w!("Local\\LwkDock.SingleInstance")) };
+    // A trial copy with its own settings can run beside it.
+    let trial = if std::env::var_os("LWKDOCK_DIR").is_some() { ".Trial" } else { "" };
+    let name = HSTRING::from(format!("Local\\LwkDock.SingleInstance{trial}"));
+    let _only = unsafe { CreateMutexW(std::ptr::null(), true.into(), PCWSTR(name.as_ptr())) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS || first == Some("--quit") {
         let msg = if first == Some("--quit") { app::WM_QUIT_DOCK } else { app::WM_SETTINGS };
         unsafe {

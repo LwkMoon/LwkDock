@@ -2,7 +2,7 @@
 
 use crate::autostart;
 use crate::gfx::*;
-use crate::settings::{Hide, SIZES, Settings};
+use crate::settings::{Hide, Settings, Size};
 use crate::theme::{self, AMBER, CREAM, Color, GOLD, THEMES, fade, get, rgb};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -17,7 +17,7 @@ pub const HEIGHT: f32 = 626.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
     Theme(usize),
-    Size,
+    Icons(Size),
     Magnify,
     Glass,
     When(Hide),
@@ -28,8 +28,22 @@ pub enum Control {
 }
 use Control::*;
 
-const ALL: [Control; 12] =
-    [Theme(0), Theme(1), Size, Magnify, Glass, When(Hide::Smart), When(Hide::Never), When(Hide::Always), Labels, Tiles, Autostart, Quit];
+const ALL: [Control; 14] = [
+    Theme(0),
+    Theme(1),
+    Icons(Size::Small),
+    Icons(Size::Medium),
+    Icons(Size::Large),
+    Magnify,
+    Glass,
+    When(Hide::Smart),
+    When(Hide::Never),
+    When(Hide::Always),
+    Labels,
+    Tiles,
+    Autostart,
+    Quit,
+];
 
 const LEFT: f32 = 24.0;
 const INNER: f32 = WIDTH - 2.0 * LEFT;
@@ -38,15 +52,20 @@ const SLIDERS_TOP: f32 = 240.0;
 const REST_TOP: f32 = 388.0;
 const ROW: f32 = 44.0;
 
+/// One of three buttons next to each other, in the row at `top`.
+fn choice(top: f32, i: i32) -> Rect {
+    Rect::new(LEFT + INNER - 14.0 - 288.0 + i as f32 * 96.0, top + 7.0, 96.0, 30.0)
+}
+
 /// Where it is, in units of 1/96 inch.
 fn area(c: Control) -> Rect {
     let row = |top: f32, i: f32| Rect::new(LEFT, top + i * ROW, INNER, ROW);
     match c {
         Theme(i) => Rect::new(LEFT + i as f32 * 256.0, THEMES_TOP, 236.0, 134.0),
-        Size => row(SLIDERS_TOP, 0.0),
+        Icons(i) => choice(SLIDERS_TOP, i as i32),
         Magnify => row(SLIDERS_TOP, 1.0),
         Glass => row(SLIDERS_TOP, 2.0),
-        When(h) => Rect::new(LEFT + INNER - 14.0 - 288.0 + h as i32 as f32 * 96.0, REST_TOP + 7.0, 96.0, 30.0),
+        When(h) => choice(REST_TOP, h as i32),
         Labels => row(REST_TOP, 1.0),
         Tiles => row(REST_TOP, 2.0),
         Autostart => row(REST_TOP, 3.0),
@@ -85,7 +104,6 @@ pub struct Prefs {
 
 fn value(c: Control, s: &Settings) -> (f32, String) {
     match c {
-        Size => ((s.icon_size - SIZES.0) / (SIZES.1 - SIZES.0), format!("{:.0} px", s.icon_size)),
         Magnify if s.magnification < 0.01 => (0.0, "Off".into()),
         Magnify => (s.magnification, format!("{:.0}%", s.magnification * 100.0)),
         _ => (s.glass, format!("{:.0}%", s.glass * 100.0)),
@@ -95,7 +113,6 @@ fn value(c: Control, s: &Settings) -> (f32, String) {
 fn set_value(c: Control, s: &mut Settings, v: f32) {
     let v = v.clamp(0.0, 1.0);
     match c {
-        Size => s.icon_size = (SIZES.0 + v * (SIZES.1 - SIZES.0)).round(),
         Magnify => s.magnification = (v * 100.0).round() / 100.0,
         Glass => s.glass = (v * 100.0).round() / 100.0,
         _ => {}
@@ -184,7 +201,7 @@ impl Prefs {
                 self.state.pressed = under;
                 self.dirty = true;
                 unsafe { SetCapture(self.window) };
-                if let Some(c @ (Size | Magnify | Glass)) = under
+                if let Some(c @ (Magnify | Glass)) = under
                     && x > track(c).x - 12.0
                 {
                     self.state.drag = Some(c);
@@ -219,6 +236,7 @@ impl Prefs {
         self.dirty = true;
         match c {
             Theme(i) => settings.theme = THEMES[i].id.into(),
+            Icons(i) => settings.size = i,
             When(h) => settings.hide = h,
             Labels => settings.labels = !settings.labels,
             Tiles => settings.tiles = !settings.tiles,
@@ -257,9 +275,8 @@ impl Prefs {
                 }
             }
             VK_LEFT | VK_RIGHT => {
-                if let Some(c @ (Size | Magnify | Glass)) = self.state.focus {
-                    let step = if c == Size { 1.0 / (SIZES.1 - SIZES.0) } else { 0.05 };
-                    let v = value(c, settings).0 + if key == VK_LEFT { -step } else { step };
+                if let Some(c @ (Magnify | Glass)) = self.state.focus {
+                    let v = value(c, settings).0 + if key == VK_LEFT { -0.05 } else { 0.05 };
                     set_value(c, settings, v);
                     return Action::Changed;
                 }
@@ -272,7 +289,6 @@ impl Prefs {
 
 fn title(c: Control) -> (&'static str, &'static str) {
     match c {
-        Size => ("Icon size", ""),
         Magnify => ("Magnification", ""),
         Glass => ("Glass", ""),
         Labels => ("App names", "Shown above the icon you point at"),
@@ -328,7 +344,7 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
             }
         }
 
-        for control in [Size, Magnify, Glass] {
+        for control in [Magnify, Glass] {
             let (r, (v, shown)) = (area(control), value(control, settings));
             text(title(control).0, Rect::new(r.x + 14.0, r.y, 150.0, r.h), 13.5, false, Align::Left, t.text);
             text(&shown, Rect::new(r.right() - 74.0, r.y, 60.0, r.h), 12.5, false, Align::Right, t.dim);
@@ -341,17 +357,25 @@ pub fn paint(gfx: &Gfx, to: &Surface, s: f32, settings: &Settings, state: &State
             c.dot(x, y, 3.0 * s, t.on_accent);
         }
 
-        text("Hide the dock", Rect::new(LEFT + 14.0, REST_TOP, 160.0, ROW), 13.5, false, Align::Left, t.text);
-        let first = area(When(Hide::Smart));
-        c.fill(px(Rect::new(first.x, first.y, 288.0, first.h)), 8.0 * s, t.page);
-        for (h, name) in [(Hide::Smart, "When covered"), (Hide::Never, "Never"), (Hide::Always, "Always")] {
-            let (r, on) = (area(When(h)), settings.hide == h);
-            if on {
-                c.fill(px(r.grow(-2.0)), 6.0 * s, t.accent);
-            } else if state.hover == Some(When(h)) {
-                c.fill(px(r.grow(-2.0)), 6.0 * s, t.line);
+        let sizes = [(Size::Small, "Small"), (Size::Medium, "Medium"), (Size::Large, "Large")];
+        let hides = [(Hide::Smart, "When covered"), (Hide::Never, "Never"), (Hide::Always, "Always")];
+        let rows = [
+            ("Size", SLIDERS_TOP, sizes.map(|(i, name)| (Icons(i), name, settings.size == i))),
+            ("Hide the dock", REST_TOP, hides.map(|(h, name)| (When(h), name, settings.hide == h))),
+        ];
+        for (name, top, choices) in rows {
+            text(name, Rect::new(LEFT + 14.0, top, 160.0, ROW), 13.5, false, Align::Left, t.text);
+            let first = area(choices[0].0);
+            c.fill(px(Rect::new(first.x, first.y, 288.0, first.h)), 8.0 * s, t.page);
+            for (control, name, on) in choices {
+                let r = area(control);
+                if on {
+                    c.fill(px(r.grow(-2.0)), 6.0 * s, t.accent);
+                } else if state.hover == Some(control) {
+                    c.fill(px(r.grow(-2.0)), 6.0 * s, t.line);
+                }
+                text(name, r, 12.5, on, Align::Center, if on { t.on_accent } else { t.text });
             }
-            text(name, r, 12.5, on, Align::Center, if on { t.on_accent } else { t.text });
         }
 
         for (control, on) in [(Labels, settings.labels), (Tiles, settings.tiles), (Autostart, state.autostart)] {
@@ -434,7 +458,7 @@ mod tests {
     #[test]
     fn sliders_reach_both_ends() {
         let mut s = Settings::default();
-        for c in [Size, Magnify, Glass] {
+        for c in [Magnify, Glass] {
             for v in [0.0, 1.0] {
                 set_value(c, &mut s, v);
                 assert_eq!(value(c, &s).0, v);

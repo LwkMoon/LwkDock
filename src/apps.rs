@@ -24,8 +24,6 @@ pub struct Id {
 pub struct Win {
     pub hwnd: isize,
     pub id: Id,
-    pub minimized: bool,
-    pub rect: RECT,
 }
 
 pub fn hwnd(w: isize) -> HWND {
@@ -85,10 +83,7 @@ fn look(w: HWND, known: &mut HashMap<isize, Id>) -> Option<Win> {
         if !app && (style & WS_EX_NOACTIVATE.0 != 0 || GetWindow(w, GW_OWNER).is_ok_and(|o| !o.is_invalid())) {
             return None;
         }
-        // On another desktop, or a Store app that sleeps.
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-        if cloaked != 0 {
+        if cloaked(w) {
             return None;
         }
         let mut buf = [0u16; 256];
@@ -107,12 +102,100 @@ fn look(w: HWND, known: &mut HashMap<isize, Id>) -> Option<Win> {
         if id.exe.is_empty() && id.app_id.is_empty() {
             return None;
         }
-        let mut rect = RECT::default();
-        if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect as *mut _ as _, size_of::<RECT>() as u32).is_err() {
-            let _ = GetWindowRect(w, &mut rect);
-        }
-        Some(Win { hwnd: w.0 as isize, id, minimized: IsIconic(w).as_bool(), rect })
+        Some(Win { hwnd: w.0 as isize, id })
     }
+}
+
+/// Whether a window lies over a part of the screen. Unlike in the dock itself,
+/// dialogs count too.
+pub fn covered(area: &RECT) -> bool {
+    struct Look {
+        area: RECT,
+        found: bool,
+    }
+    unsafe extern "system" fn each(w: HWND, look: LPARAM) -> BOOL {
+        unsafe {
+            let look = &mut *(look.0 as *mut Look);
+            look.found = covers(w, &look.area);
+            (!look.found).into()
+        }
+    }
+    let mut look = Look { area: *area, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut look as *mut _ as isize));
+    }
+    look.found
+}
+
+unsafe fn covers(w: HWND, area: &RECT) -> bool {
+    unsafe {
+        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            return false;
+        }
+        let style = WINDOW_EX_STYLE(GetWindowLongPtrW(w, GWL_EXSTYLE) as u32);
+        if overlay(style) || style.0 & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE).0 != 0 {
+            return false;
+        }
+        let r = bounds(w);
+        let meets = r.left < area.right && r.right > area.left && r.top < area.bottom && r.bottom > area.top;
+        if !meets || r.right - r.left < 2 || r.bottom - r.top < 2 || cloaked(w) {
+            return false;
+        }
+        // Our own settings window never sends the dock away while you try
+        // things out.
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        const SHELL: [&str; 7] = [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "Windows.UI.Core.CoreWindow",
+            "XamlExplorerHostIslandWindow",
+        ];
+        pid != std::process::id() && !SHELL.contains(&class(w).as_str())
+    }
+}
+
+/// On another desktop, or a Store app that sleeps.
+unsafe fn cloaked(w: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe { DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4).is_ok() && cloaked != 0 }
+}
+
+/// Without the invisible border around windows.
+unsafe fn bounds(w: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, size_of::<RECT>() as u32).is_err() {
+            let _ = GetWindowRect(w, &mut r);
+        }
+    }
+    r
+}
+
+/// Whether an app fills the whole screen, such as a video or a game. Maximised
+/// windows do not count.
+pub fn full_screen(screen: &RECT) -> bool {
+    unsafe {
+        let front = GetForegroundWindow();
+        let mut r = RECT::default();
+        if front.is_invalid() || GetWindowRect(front, &mut r).is_err() {
+            return false;
+        }
+        let fills = r.left <= screen.left && r.top <= screen.top && r.right >= screen.right && r.bottom >= screen.bottom;
+        // With a taskbar that hides itself, maximised windows are as large as
+        // the screen too, but they still have a title bar.
+        let style = WINDOW_STYLE(GetWindowLongPtrW(front, GWL_STYLE) as u32);
+        let maximized = IsZoomed(front).as_bool() && style.contains(WS_CAPTION);
+        fills && !maximized && !matches!(class(front).as_str(), "Progman" | "WorkerW")
+    }
+}
+
+/// A game that has the screen for itself, or a presentation.
+pub fn game() -> bool {
+    unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE) }
 }
 
 fn exe_of(w: HWND) -> Option<String> {

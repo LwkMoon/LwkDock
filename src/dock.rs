@@ -5,7 +5,7 @@
 use crate::apps::{self, Id, Win};
 use crate::gfx::*;
 use crate::motion::*;
-use crate::settings::{Pin, SIZES, Settings};
+use crate::settings::{Pin, Settings, Size};
 use crate::theme::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
@@ -70,12 +70,14 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new(settings: &Settings, s: f32, width: f32) -> Self {
-        let icon = settings.icon_size * s;
-        let (over, under, margin) = (8.0 * s, 11.0 * s, 8.0 * s);
+        let icon = settings.size.icon() * s;
+        // Everything around the icons grows and shrinks with them.
+        let (over, under, margin) = (icon * 0.17, icon * 0.26, 6.0 * s);
+        let largest = Size::Large.icon() * s;
         // Room for the largest icon that can be chosen, and the name above it.
         // Always the same, so nothing has to be made anew while a slider moves.
-        let height = margin + under + 2.0 * SIZES.1 * s + 46.0 * s;
-        Self { s, icon, gap: 8.0 * s, pad: 7.0 * s, under, bar: over + icon + under, margin, width, height: height.ceil() }
+        let height = margin + 2.26 * largest + 46.0 * s;
+        Self { s, icon, gap: icon * 0.18, pad: icon * 0.17, under, bar: over + icon + under, margin, width, height: height.ceil() }
     }
 }
 
@@ -263,7 +265,7 @@ impl Dock {
         let glass = Glass {
             view: [to.width as f32, to.height as f32],
             scale: s,
-            radius: (m.bar * 0.32).min(24.0 * s),
+            radius: m.bar * 0.32,
             slab: [self.bar.cx(), self.bar.cy(), self.bar.w / 2.0, self.bar.h / 2.0],
             tint: fade(theme.tint, strength),
             rim: theme.rim,
@@ -288,7 +290,7 @@ impl Dock {
                 let opacity = shown * if self.pressed == Some(i) { 0.65 } else { 1.0 };
                 self.icon(c, item, r, opacity, theme, settings.tiles);
                 if !item.windows.is_empty() {
-                    c.dot(r.cx(), self.bar.bottom() - 5.5 * s, 2.0 * s, fade(theme.dot, shown));
+                    c.dot(r.cx(), self.bar.bottom() - m.under * 0.5, (m.icon * 0.045).max(1.5 * s), fade(theme.dot, shown));
                 }
             }
             if settings.labels && self.tip.x > 0.01 {
@@ -324,9 +326,9 @@ impl Dock {
     fn label(&self, c: &Canvas, theme: &Theme) {
         let (Some(i), s) = (self.pointed(), self.m.s) else { return };
         let (icon, a) = (self.spot(i), self.tip.x.clamp(0.0, 1.0));
-        let size = 13.0 * s;
+        let size = 12.5 * s;
         let w = (c.gfx.text_width(&self.tip_text, size, true) + 22.0 * s).min(280.0 * s).ceil();
-        let h = 28.0 * s;
+        let h = 26.0 * s;
         let x = (icon.cx() - w / 2.0).clamp(4.0 * s, (self.m.width - w - 4.0 * s).max(4.0 * s)).round();
         let r = Rect::new(x, (icon.y - h - 9.0 * s + (1.0 - a) * 4.0 * s).max(0.0).round(), w, h);
         c.fill(r, 9.0 * s, fade(theme.label, a));
@@ -350,7 +352,7 @@ mod tests {
     }
     fn win(hwnd: isize, name: &str) -> Win {
         let id = Id { exe: format!("C:\\{name}.exe"), app_id: String::new() };
-        Win { hwnd, id, minimized: false, rect: Default::default() }
+        Win { hwnd, id }
     }
     fn dock() -> Dock {
         Dock::new(Metrics::new(&Settings::default(), 1.0, 1366.0))

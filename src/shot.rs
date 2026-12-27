@@ -4,7 +4,7 @@
 use crate::app::{Screen, icon_size};
 use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, Size};
 use crate::{apps, picture, prefs, theme};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
@@ -19,7 +19,8 @@ pub fn take(args: &[String]) -> Result<()> {
     }
     for a in args.iter().skip(3) {
         match a.split_once('=') {
-            Some(("size", v)) => s.icon_size = v.parse().unwrap_or(s.icon_size),
+            Some(("size", "small")) => s.size = Size::Small,
+            Some(("size", "large")) => s.size = Size::Large,
             Some(("glass", v)) => s.glass = v.parse().unwrap_or(s.glass),
             Some(("tiles", v)) => s.tiles = v == "1",
             _ => {}

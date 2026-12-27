@@ -12,6 +12,25 @@ pub enum Hide {
     Always,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Size {
+    Small,
+    Medium,
+    Large,
+}
+
+impl Size {
+    /// Height of an icon, in units of 1/96 inch.
+    pub fn icon(self) -> f32 {
+        match self {
+            Size::Small => 24.0,
+            Size::Medium => 30.0,
+            Size::Large => 38.0,
+        }
+    }
+}
+
 /// An app that stays in the dock.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -30,7 +49,7 @@ pub struct Pin {
 pub struct Settings {
     /// "gold-moon" or "clear".
     pub theme: String,
-    pub icon_size: f32,
+    pub size: Size,
     /// 0 = off, 1 = twice as large under the cursor.
     pub magnification: f32,
     /// 0 = clear, 1 = nearly solid.
@@ -48,7 +67,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "gold-moon".into(),
-            icon_size: 44.0,
+            size: Size::Medium,
             magnification: 0.55,
             glass: 0.55,
             hide: Hide::Smart,
@@ -59,14 +78,11 @@ impl Default for Settings {
     }
 }
 
-pub const SIZES: (f32, f32) = (32.0, 72.0);
-
 impl Settings {
     /// A typo in the file must not break the dock.
     fn sane(mut self) -> Self {
         let d = Self::default();
         let limit = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
-        self.icon_size = limit(self.icon_size, SIZES.0, SIZES.1, d.icon_size);
         self.magnification = limit(self.magnification, 0.0, 1.0, d.magnification);
         self.glass = limit(self.glass, 0.0, 1.0, d.glass);
         self
@@ -110,9 +126,10 @@ mod tests {
 
     #[test]
     fn missing_and_silly_values_are_repaired() {
-        let s: Settings = serde_json::from_str(r#"{"icon_size": 4000, "theme": "clear"}"#).unwrap();
+        let s: Settings = serde_json::from_str(r#"{"icon_size": 44, "glass": 7, "theme": "clear"}"#).unwrap();
         let s = s.sane();
-        assert_eq!((s.icon_size, s.theme.as_str(), s.hide), (SIZES.1, "clear", Hide::Smart));
+        // The number is from version 0.1, which had a slider for the size.
+        assert_eq!((s.size, s.glass, s.theme.as_str(), s.hide), (Size::Medium, 1.0, "clear", Hide::Smart));
         assert!(s.pins.is_none());
     }
 

@@ -8,6 +8,7 @@
 
 use crate::apps::{self, Id, hwnd};
 use crate::dock::*;
+use crate::edge::{self, Zone};
 use crate::gfx::*;
 use crate::picture::{self, Backdrop, Image, high, wide};
 use crate::prefs::{Action, Prefs};
@@ -36,6 +37,8 @@ pub const WM_SETTINGS: u32 = WM_APP + 1;
 pub const WM_QUIT_DOCK: u32 = WM_APP + 2;
 /// Something from the worker is ready.
 const WM_DONE: u32 = WM_APP + 3;
+/// The cursor came to the lower edge of the screen, or left it.
+const WM_EDGE: u32 = WM_APP + 4;
 
 // Timers.
 const REFRESH: usize = 1;
@@ -43,6 +46,15 @@ const DWELL: usize = 2;
 const LEAVE: usize = 3;
 const WALLPAPER: usize = 4;
 const SAVE: usize = 5;
+const COVER: usize = 6;
+
+// In milliseconds, the same as in LwkNotch.
+/// How long the cursor rests on the edge before the dock comes out.
+const REST_ON_EDGE: u32 = 250;
+/// The dock goes away this long after the cursor left it...
+const STAY: u32 = 450;
+/// ...and stays longer at first, as it takes a moment to reach it.
+const STAY_AT_FIRST: u32 = STAY + 1200;
 
 struct Msg {
     window: isize,
@@ -55,6 +67,7 @@ thread_local! {
     static INBOX: RefCell<Vec<Msg>> = const { RefCell::new(Vec::new()) };
     static VIEW: Cell<isize> = const { Cell::new(0) };
     static REFRESH_DUE: Cell<bool> = const { Cell::new(false) };
+    static COVER_DUE: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: LPARAM) -> LRESULT {
@@ -77,6 +90,7 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
             | WM_SETTINGS
             | WM_QUIT_DOCK
             | WM_DONE
+            | WM_EDGE
     );
     if wanted {
         if pad && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
@@ -106,9 +120,19 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, mut l: L
 /// Marks the class of the pad.
 const PAD_EXTRA: i32 = 8;
 
-unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
-    if object == OBJID_WINDOW.0 && child == 0 && !window.is_invalid() && !REFRESH_DUE.replace(true) {
-        unsafe { SetTimer(Some(hwnd(VIEW.get())), REFRESH, 80, None) };
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || child != 0 || window.is_invalid() {
+        return;
+    }
+    let after = |due: &'static std::thread::LocalKey<Cell<bool>>, timer, ms| {
+        if !due.replace(true) {
+            unsafe { SetTimer(Some(hwnd(VIEW.get())), timer, ms, None) };
+        }
+    };
+    after(&COVER_DUE, COVER, 40);
+    // A window that only moves changes nothing in the dock itself.
+    if event != EVENT_OBJECT_LOCATIONCHANGE {
+        after(&REFRESH_DUE, REFRESH, 80);
     }
 }
 
@@ -199,6 +223,10 @@ struct App {
     covered: bool,
     /// An app fills the whole screen.
     full: bool,
+    /// A game has the screen for itself.
+    game: bool,
+    /// The view is on the screen. It is not while the dock is away.
+    shown: bool,
     /// The cursor called the dock back, or is on it.
     called: bool,
     on_pad: bool,
@@ -239,6 +267,7 @@ pub fn run(show_settings: bool) -> Result<()> {
             settings::save(&settings);
         }
         crate::autostart::repair();
+        edge::start(view, WM_EDGE);
         let (jobs, done) = worker(view.0 as isize);
         let screen = Screen::main();
         let dock = Dock::new(Metrics::new(&settings, screen.scale, wide(&screen.work) as f32));
@@ -263,6 +292,8 @@ pub fn run(show_settings: bool) -> Result<()> {
             front_hook: None,
             covered: false,
             full: false,
+            game: false,
+            shown: false,
             called: false,
             on_pad: false,
             pad_at: RECT::default(),
@@ -347,6 +378,7 @@ impl App {
             for h in self.hooks.drain(..).chain(self.front_hook.take().map(|h| h.1)) {
                 let _ = UnhookWinEvent(h);
             }
+            edge::watch(Vec::new());
             self.surface = None;
             if let Some(p) = self.prefs.take() {
                 p.close();
@@ -398,6 +430,9 @@ impl App {
         }
         self.dock.step(dt);
         self.place_pad();
+        if self.hidden() && !self.dock.slide.moving() {
+            return self.show_view(false);
+        }
         let photo = self.photo.as_ref().filter(|_| self.over_window);
         let scene = photo.or(self.wall.as_ref());
         let (Some(surface), Some(scene)) = (&self.surface, scene) else { return };
@@ -437,19 +472,16 @@ impl App {
         self.dock.slide.to > 0.5
     }
 
-    /// Lays the pad on the dock, or on the edge of the screen while it is away.
+    /// Lays the pad on the dock.
     fn place_pad(&mut self) {
         let (strip, b, m) = (self.strip(), self.dock.bar, self.dock.m);
         let (l, r) = (strip.left + b.x.floor() as i32, strip.left + b.right().ceil() as i32);
-        let top = if self.hidden() {
-            strip.bottom - (2.0 * m.s).ceil() as i32
-        } else if self.dock.hover.to > 0.0 {
+        let mut height = m.bar + m.margin;
+        if self.dock.hover.to > 0.0 {
             // Up to the top of the largest icon.
-            let grown = m.margin + m.under + m.icon * (1.0 + self.settings.magnification);
-            strip.bottom - grown.max(m.bar + m.margin).ceil() as i32
-        } else {
-            strip.bottom - (m.bar + m.margin).ceil() as i32
-        };
+            height = height.max(m.margin + m.under + m.icon * (1.0 + self.settings.magnification));
+        }
+        let top = strip.bottom - height.ceil() as i32;
         let at = RECT { left: l, top, right: r, bottom: strip.bottom };
         if at != self.pad_at {
             self.pad_at = at;
@@ -459,12 +491,20 @@ impl App {
         }
     }
 
-    /// Decides whether the dock is up or away.
+    /// Where the cursor calls the dock: as wide as the dock, at the very edge of
+    /// the screen, which is below the taskbar.
+    fn zone(&self) -> Zone {
+        let (left, b) = (self.strip().left as f32, self.dock.bar);
+        let half = (b.w / 2.0).max(150.0 * self.dock.m.s);
+        Zone { left: (left + b.cx() - half) as i32, right: (left + b.cx() + half) as i32, bottom: self.screen.all.bottom }
+    }
+
+    /// Decides whether the dock is out or away.
     fn show_or_hide(&mut self) {
-        let away = self.full
+        let away = self.game
             || match self.settings.hide {
-                Hide::Never => false,
-                Hide::Smart => self.covered && !self.called,
+                Hide::Never => self.full && !self.called,
+                Hide::Smart => (self.covered || self.full) && !self.called,
                 Hide::Always => !self.called,
             };
         if !self.covered {
@@ -476,19 +516,33 @@ impl App {
         }
         self.dock.slide.to = away as i32 as f32;
         if away {
-            self.dock.hover.to = 0.0;
+            // A hidden window is not told that the mouse left it.
+            (self.on_pad, self.dock.hover.to, self.dock.pressed) = (false, 0.0, None);
+        } else {
+            self.show_view(true);
         }
         self.place_pad();
-        if self.full {
-            // A hidden window is not told that the mouse left it.
-            (self.on_pad, self.called) = (false, false);
-        }
-        let show = if self.full { SW_HIDE } else { SW_SHOWNOACTIVATE };
         unsafe {
-            let _ = ShowWindow(self.view, show);
-            let _ = ShowWindow(self.pad, show);
+            let _ = ShowWindow(self.pad, if away { SW_HIDE } else { SW_SHOWNOACTIVATE });
         }
+        edge::watch(if away && !self.game { vec![self.zone()] } else { Vec::new() });
         self.dirty = true;
+    }
+
+    /// Off the screen while the dock is away, so it cannot slow a game down.
+    fn show_view(&mut self, on: bool) {
+        if std::mem::replace(&mut self.shown, on) == on {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(self.view, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            if on {
+                // The pad has to stay above the view.
+                for w in [self.view, self.pad] {
+                    let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
     }
 
     fn timer(&self, id: usize, ms: u32) {
@@ -510,11 +564,6 @@ impl App {
             unsafe {
                 let _ = TrackMouseEvent(&mut t);
             }
-            if self.hidden() {
-                // Only for a cursor that rests there, not one on its way to the
-                // taskbar.
-                self.timer(DWELL, 160);
-            }
         }
         if self.dock.hover.x < 0.02 {
             self.dock.cursor.jump(x);
@@ -532,8 +581,7 @@ impl App {
         self.on_pad = false;
         self.dock.hover.to = 0.0;
         self.dock.pressed = None;
-        self.stop(DWELL);
-        self.timer(LEAVE, 350);
+        self.timer(LEAVE, STAY);
         self.dirty = true;
     }
 
@@ -553,33 +601,26 @@ impl App {
         }
         self.dock.layout();
 
+        self.check_cover();
+    }
+
+    /// Looks whether the dock is in the way of something.
+    fn check_cover(&mut self) {
         let (strip, m) = (self.strip(), self.dock.m);
-        let bar = RECT {
+        // Where it lies when it is out, even if it is away now.
+        let place = RECT {
             left: strip.left + self.dock.bar.x as i32,
             right: strip.left + self.dock.bar.right() as i32,
             top: strip.bottom - (m.bar + m.margin) as i32,
             bottom: strip.bottom,
         };
-        let meets = |r: &RECT| r.left < bar.right && r.right > bar.left && r.top < bar.bottom && r.bottom > bar.top;
-        // Our own settings window is not in the list, so it never sends the dock
-        // away while you try things out.
-        self.covered = open.iter().any(|w| !w.minimized && meets(&w.rect));
+        self.covered = apps::covered(&place);
+        self.full = apps::full_screen(&self.screen.all);
+        self.game = apps::game();
         unsafe {
-            let front = GetForegroundWindow();
-            let mut r = RECT::default();
-            let _ = GetWindowRect(front, &mut r);
-            let all = self.screen.all;
-            let fills = r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom;
-            // With a taskbar that hides itself, maximised windows are as large as
-            // the screen too, but they still have a title bar.
-            let style = WINDOW_STYLE(GetWindowLongPtrW(front, GWL_STYLE) as u32);
-            let maximized = IsZoomed(front).as_bool() && style.contains(WS_CAPTION);
-            let desktop = matches!(apps::class(front).as_str(), "Progman" | "WorkerW");
-            self.full = fills && !maximized && !desktop && !front.is_invalid();
-
-            // The window in front can also be moved or maximised by its own app.
-            // Only its thread is watched: all of them would wake the dock too often.
-            let thread = GetWindowThreadProcessId(front, None);
+            // The window in front is also watched while it moves. Only its
+            // thread: all of them would wake the dock too often.
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
             if self.front_hook.as_ref().is_none_or(|h| h.0 != thread) {
                 if let Some((_, h)) = self.front_hook.take() {
                     let _ = UnhookWinEvent(h);
@@ -749,14 +790,27 @@ impl App {
                         REFRESH_DUE.set(false);
                         self.refresh();
                     }
-                    DWELL if self.on_pad => {
+                    COVER => {
+                        COVER_DUE.set(false);
+                        self.check_cover();
+                    }
+                    DWELL if self.hidden() => {
                         self.called = true;
-                        self.show_or_hide();
-                        self.dock.hover.to = 1.0;
+                        self.check_cover();
+                        // Goes away again if the cursor never comes to it.
+                        self.timer(LEAVE, STAY_AT_FIRST);
                     }
                     LEAVE if !self.on_pad => {
-                        self.called = false;
-                        self.show_or_hide();
+                        let mut p = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut p);
+                        }
+                        if self.zone().has(p) {
+                            self.timer(LEAVE, STAY);
+                        } else {
+                            self.called = false;
+                            self.check_cover();
+                        }
                     }
                     WALLPAPER => {
                         let _ = self.jobs.send(Job::Wallpaper(self.screen.all, self.strip()));
@@ -766,6 +820,8 @@ impl App {
                 }
             }
             WM_DONE => self.collect(),
+            WM_EDGE if m.w.0 > 0 && self.hidden() => self.timer(DWELL, REST_ON_EDGE),
+            WM_EDGE => self.stop(DWELL),
             WM_SETTINGS => self.open_settings(),
             WM_QUIT_DOCK => self.quit = true,
             WM_SETTINGCHANGE if window == self.view => {

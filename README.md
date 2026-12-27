@@ -9,7 +9,8 @@ A lightweight liquid glass dock for Windows 10 and 11, in black and gold. Native
 - Bends and blurs your wallpaper through real glass, with a bright rim and a light that follows the cursor
 - Icons swell under the cursor, and hop while an app starts
 - Starts with the apps you pinned to the taskbar, and adds whatever else is open
-- Slides away when a window needs the room; rest the cursor on the lower edge to call it back
+- Slides away as soon as a window covers it, like LwkNotch; push the cursor against the very bottom of the screen to call it back
+- Comes in small, medium and large
 - Leaves the Windows taskbar alone
 
 ## Themes
