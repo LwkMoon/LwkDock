@@ -10,6 +10,7 @@ mod bar;
 mod clipboard;
 mod dock;
 mod edge;
+mod files;
 mod find;
 mod gfx;
 mod launch;

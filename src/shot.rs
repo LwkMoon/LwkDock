@@ -1,4 +1,4 @@
-//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | rest] [key=value ...]`
+//! `lwkdock --shot out.png [theme] [cursor 0..1 | settings | settings2 | bar | launcher | search | files | rest] [key=value ...]`
 //! draws the dock into a picture, without showing anything on the screen.
 
 use crate::app::{Screen, icon_size};
@@ -6,7 +6,7 @@ use crate::dock::{Dock, Kind, Metrics};
 use crate::gfx::*;
 use crate::settings::{self, Settings, Size};
 use crate::status::{Network, Status};
-use crate::{apps, bar, find, launch, picture, prefs, theme};
+use crate::{apps, bar, files, find, launch, picture, prefs, theme};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::core::Result;
@@ -55,7 +55,7 @@ pub fn take(args: &[String]) -> Result<()> {
         return picture::save_png(&to.read(&gfx)?, out);
     }
 
-    if what == "launcher" || what == "search" {
+    if matches!(what, "launcher" | "search" | "files") {
         // Only apps that come with Windows: what else is installed is nobody's
         // business.
         const KNOWN: &str = "Alarms & Clock,Calculator,Calendar,Camera,Character Map,Command Prompt,Control Panel,File Explorer,Mail,Maps,\
@@ -63,8 +63,9 @@ pub fn take(args: &[String]) -> Result<()> {
             Task Manager,Voice Recorder,Weather,Windows PowerShell,Windows Security,WordPad,Magnifier,Run,Resource Monitor,Disk Cleanup";
         let mut shelf = launch::Shelf { read: Some(std::time::Instant::now()), ..Default::default() };
         shelf.list = find::installed();
+        shelf.places = files::places();
         shelf.list.retain(|e| KNOWN.split(',').any(|k| k.trim() == e.name));
-        let (w, h) = launch::outside(540.0);
+        let (w, h) = launch::outside(launch::HEIGHT);
         let size = |v: f32| (v * screen.scale).ceil() as i32;
         let left = (screen.all.left + screen.all.right - size(w)) / 2;
         let at = RECT { left, right: left + size(w), top: screen.work.bottom - 60 - size(h), bottom: screen.work.bottom - 60 };
@@ -74,10 +75,35 @@ pub fn take(args: &[String]) -> Result<()> {
             image.iter_mut().for_each(picture::round);
             shelf.icons.insert(e.id.clone(), image.and_then(|i| to.bitmap(&i).ok()));
         }
-        let mut state = launch::State::new(540.0, 120.0);
+        let mut state = launch::State::new(launch::HEIGHT, 120.0);
         state.fill(&shelf, &["Notepad", "Photos", "Calculator", "Paint", "Settings", "Microsoft Edge"].map(String::from));
+        // Made up, for the same reason.
+        let file = |name: &str, days: u64| files::Item {
+            name: name.into(),
+            path: format!(r"C:\Users\me\Documents\{name}"),
+            folder: !name.contains('.'),
+            size: 0,
+            when: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400 + 60)),
+        };
+        let some = ["Camping", "Letters", "Recipes", "Budget.txt", "Calendar 2027.pdf", "Guitar chords.txt", "Holiday.jpg", "Moon.png", "To do.txt"];
+        let items: Vec<_> = some.iter().zip([2, 40, 9, 1, 3, 75, 130, 5, 0]).map(|(n, d)| file(n, d)).collect();
+        for (i, from) in items.iter().map(|i| (i, if i.folder { files::icon_source(i) } else { i.name.clone() })) {
+            let empty = std::env::temp_dir().join(&from);
+            let made = !i.folder && !empty.exists() && std::fs::write(&empty, "").is_ok();
+            let image = picture::icon(if i.folder { &from } else { empty.to_str().unwrap_or_default() }, size(launch::ICON));
+            if made {
+                let _ = std::fs::remove_file(&empty);
+            }
+            shelf.icons.insert(i.icon(), image.and_then(|i| to.bitmap(&i).ok()));
+        }
         if what == "search" {
             state.ask("ca".into(), &shelf);
+            state.take_found("ca", &[file("Camping", 0), file("Calendar 2027.pdf", 0)], &shelf);
+        }
+        if what == "files" {
+            let documents = shelf.places.iter().find(|p| p.name == "Documents").and_then(|p| p.path.clone());
+            state.go(documents.clone(), &shelf);
+            state.fill_folder(&documents, &items);
         }
         let back = picture::wallpaper(screen.all, at);
         let scene = gfx.scene(&back.sharp, &back.soft)?;

@@ -10,9 +10,10 @@ use crate::apps::{self, Id, hwnd};
 use crate::bar::Bar;
 use crate::dock::*;
 use crate::edge::{self, Zone};
+use crate::files;
 use crate::find::{self, Used};
 use crate::gfx::*;
-use crate::launch::{Launcher, Shelf};
+use crate::launch::{self, Launcher, Shelf};
 use crate::live::Live;
 use crate::peek::{Hit, Peek, Place};
 use crate::picture::{self, Backdrop, Image, high, wide};
@@ -23,8 +24,8 @@ use crate::theme::{self, Theme};
 use crate::{status, taskbar};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
 
 mod start;
 mod top;
@@ -71,6 +72,7 @@ const PEEK: usize = 7;
 const TICK: usize = 8;
 const AWAY: usize = 9;
 const APPS: usize = 10;
+const OUTSIDE: usize = 11;
 
 // In milliseconds, the same as in LwkNotch.
 /// How long the cursor rests on the edge before the dock comes out.
@@ -246,8 +248,9 @@ enum Job {
     Status,
     /// The list of all installed apps.
     Apps,
-    /// The icon of one of them, by its id.
-    Tile(String, i32),
+    /// An icon for the launcher: what it is known by, and where it comes from.
+    Tile(launch::Missing, i32),
+    Folder(Option<String>),
 }
 
 enum Done {
@@ -255,7 +258,10 @@ enum Done {
     Wallpaper(Backdrop, RECT),
     Bin(bool),
     Status(Status),
-    Apps(Vec<find::Entry>),
+    Apps(Vec<find::Entry>, Vec<files::Place>),
+    Folder(Option<String>, Vec<files::Item>),
+    /// Files for a query.
+    Found(String, Vec<files::Item>),
     Tile(String, i32, Option<Image>),
 }
 
@@ -272,9 +278,13 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
                 Job::Icon(pin, size) => Done::Icon(pin.path.clone(), picture::icon(&pin.path, size), apps::name_of(&pin)),
                 Job::Bin => Done::Bin(apps::bin_full()),
                 Job::Status => Done::Status(status::read()),
-                Job::Apps => Done::Apps(find::installed()),
-                Job::Tile(id, size) => {
-                    let mut image = picture::icon(&format!("shell:AppsFolder\\{id}"), size);
+                Job::Apps => Done::Apps(find::installed(), files::places()),
+                Job::Folder(path) => {
+                    let items = path.as_deref().map_or_else(files::recent, files::list);
+                    Done::Folder(path, items)
+                }
+                Job::Tile((id, from), size) => {
+                    let mut image = if files::away(&from) { None } else { picture::icon(&from, size) };
                     image.iter_mut().for_each(picture::round);
                     Done::Tile(id, size, image)
                 }
@@ -289,6 +299,59 @@ fn worker(view: isize) -> (Sender<Job>, Receiver<Done>) {
         }
     });
     (jobs, done)
+}
+
+/// Asks the index of Windows for files. Only the newest query counts.
+fn finder(view: isize) -> (Sender<String>, Receiver<Done>) {
+    let (queries, inbox) = channel::<String>();
+    let (outbox, done) = channel();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut index: Option<files::Index> = None;
+        loop {
+            let mut query = match inbox.recv_timeout(Duration::from_secs(60)) {
+                Ok(q) => q,
+                // Nobody searches, so the connection only costs memory.
+                Err(RecvTimeoutError::Timeout) => {
+                    index = None;
+                    match inbox.recv() {
+                        Ok(q) => q,
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => return,
+            };
+            // Waits for a short break in the typing.
+            while let Ok(newer) = inbox.recv_timeout(Duration::from_millis(120)) {
+                query = newer;
+            }
+            if index.is_none() {
+                index = files::Index::open().inspect_err(|e| log!("index: {e}")).ok();
+            }
+            if query.is_empty() {
+                continue;
+            }
+            let found = index.as_ref().map(|i| i.find(&query));
+            let found = match found {
+                Some(Err(e)) => {
+                    log!("search: {e}");
+                    // It may have been restarted. The next one opens it again.
+                    index = None;
+                    Vec::new()
+                }
+                other => other.and_then(Result::ok).unwrap_or_default(),
+            };
+            if outbox.send(Done::Found(query, found)).is_err() {
+                return;
+            }
+            unsafe {
+                let _ = PostMessageW(Some(hwnd(view)), WM_DONE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    (queries, done)
 }
 
 /// The dock on one screen.
@@ -414,6 +477,10 @@ struct App {
     /// The same for what the launcher needs, so the dock never waits for it.
     slow_jobs: Sender<Job>,
     slow_done: Receiver<Done>,
+    folder_jobs: Sender<Job>,
+    folder_done: Receiver<Done>,
+    queries: Sender<String>,
+    found: Receiver<Done>,
     shelf: Shelf,
     known: HashMap<isize, Id>,
     hooks: Vec<HWINEVENTHOOK>,
@@ -464,6 +531,8 @@ pub fn run(show_settings: bool) -> Result<()> {
         edge::start(view, WM_EDGE);
         let (jobs, done) = worker(view.0 as isize);
         let (slow_jobs, slow_done) = worker(view.0 as isize);
+        let (folder_jobs, folder_done) = worker(view.0 as isize);
+        let (queries, found) = finder(view.0 as isize);
         let mut app = App {
             instance,
             gfx: Gfx::new()?,
@@ -476,6 +545,10 @@ pub fn run(show_settings: bool) -> Result<()> {
             done,
             slow_jobs,
             slow_done,
+            folder_jobs,
+            folder_done,
+            queries,
+            found,
             shelf: Shelf { used: Used::load(), ..Default::default() },
             known: HashMap::new(),
             hooks: Vec::new(),
@@ -891,6 +964,7 @@ impl App {
             self.here.dock.hover.to = self.here.launch.is_none() as i32 as f32;
         }
         self.here.dirty = true;
+        self.launcher_stays();
 
         let far = (at.0 - self.here.pressed_at.0).abs().max((at.1 - self.here.pressed_at.1).abs()) as f32 > 6.0 * self.here.dock.m.s;
         if let Some(i) = self.here.dock.pressed.filter(|i| far && self.here.dock.items[*i].kind == Kind::App) {
@@ -919,6 +993,7 @@ impl App {
             return;
         }
         self.here.on_pad = false;
+        self.launcher_waits(launch::PATIENCE);
         self.here.dock.pressed = None;
         // The cursor may be on its way to the windows above.
         if self.here.peek.is_none() {
@@ -1393,6 +1468,7 @@ impl App {
                     TICK => self.tick(),
                     AWAY => self.apply_taskbar(),
                     APPS => self.read_apps(),
+                    OUTSIDE => self.launcher_timer(),
                     SAVE => settings::save(&self.settings),
                     _ => {}
                 }
@@ -1446,7 +1522,11 @@ impl App {
 
     /// Takes what the worker has ready.
     fn collect(&mut self) {
-        while let Ok(done) = self.done.try_recv().or_else(|_| self.slow_done.try_recv()) {
+        let next = |a: &Self| {
+            let more = || a.folder_done.try_recv().or_else(|_| a.found.try_recv());
+            a.done.try_recv().or_else(|_| a.slow_done.try_recv()).or_else(|_| more())
+        };
+        while let Ok(done) = next(self) {
             match done {
                 Done::Icon(path, image, name) => self.each(|a| {
                     let p = &mut a.here;
@@ -1461,8 +1541,21 @@ impl App {
                 Done::Wallpaper(b, strip) => self.each(|a| a.take_wallpaper(&b, strip)),
                 Done::Bin(full) => self.each(|a| a.here.dock.bin_full = full),
                 Done::Status(s) => self.status = s,
-                Done::Apps(list) => {
-                    self.take_apps(list);
+                Done::Folder(path, items) => {
+                    log!("folder with {} items", items.len());
+                    if path.is_none() {
+                        self.shelf.recent = items.clone();
+                    }
+                    self.each(|a| a.launcher_hears(|l, _| l.state.fill_folder(&path, &items)));
+                    continue;
+                }
+                Done::Found(query, items) => {
+                    log!("found {} files", items.len());
+                    self.each(|a| a.launcher_hears(|l, shelf| l.state.take_found(&query, &items, shelf)));
+                    continue;
+                }
+                Done::Apps(list, places) => {
+                    self.take_apps(list, places);
                     continue;
                 }
                 Done::Tile(id, size, image) => {

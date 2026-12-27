@@ -27,13 +27,15 @@ Two things are off until you want them:
 
 Click the moon and a panel of glass grows out of the dock, in place of the Windows Start menu.
 
-![The launcher](docs/launcher.png) ![Searching in it](docs/launcher-search.png)
+![The launcher](docs/launcher.png) ![Its page with files](docs/launcher-files.png)
 
-- Just type: it finds apps and pages of the Windows settings, and works out sums like `12*(3+4)`. Enter opens the first result, or copies the sum.
+- Just type: it finds apps, pages of the Windows settings, folders and files, and works out sums like `12*(3+4)`. Enter opens the first result, or copies the sum.
 - The apps you open most are at the top, then all of them from A to Z. Uninstallers, manuals and links only show up when you search for them.
+- The Files page shows what you opened lately, and the folders you use most. Look through them right there, or drag a file out to another window: that makes a copy, so nothing ever leaves its place by accident.
 - Drag an app down to the dock to keep it there, or right-click it.
+- It goes away by itself a second after the cursor left it. While you type it stays.
 - Lock, sleep, restart and shut down are in the lower right corner. The last two ask first.
-- The arrow keys, Page Up and Page Down work too. Escape clears the search, then closes the launcher.
+- The arrow keys, Page Up and Page Down work too, and Tab changes the page. Escape clears the search, then closes the launcher.
 
 Folders open in whatever Windows opens them with, so LwkExplorer works if it is the default.
 
@@ -69,6 +71,7 @@ Settings are kept in `%APPDATA%\LwkDock\settings.json`, and how often you open e
 
 ## Good to know
 
+- Files are found with the search index of Windows, in your own user folder. Folders that are left out of the index are not searched.
 - While its glass is live, the dock is missing from screenshots and recordings, or it would see itself in the glass. Switch off "Live glass" if you want it in them: then the glass shows a photo taken as the dock comes up.
 - Live glass needs Windows 10 version 2004 or newer. Before that, it is the photo too.
 - With the taskbar put away, the icons next to the clock are behind the small arrow in the menu bar.
@@ -88,7 +91,7 @@ cargo build --release
 lwkdock --shot out.png gold-moon 0.5
 ```
 
-The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, `bar` the menu bar, and `launcher` and `search` the launcher.
+The third word is where the cursor is, from 0 to 1. `rest` draws the dock without a cursor, `settings` and `settings2` the two pages of the settings window, `bar` the menu bar, and `launcher`, `search` and `files` the launcher.
 
 ## License
 

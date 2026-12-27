@@ -2,9 +2,12 @@
 
 use super::top::popup;
 use super::*;
-use crate::launch::{Act, Launcher, Leave, Place, ICON};
-use crate::{clipboard, find};
-use std::time::Duration;
+use crate::launch::{Act, FIRST_PATIENCE, ICON, Launcher, Leave, Load, Missing, PATIENCE, Place, Shelf};
+use crate::{clipboard, files, find};
+
+// In the `windows` crate these need another feature.
+windows_core::link!("ole32.dll" "system" fn OleInitialize(none: *const std::ffi::c_void) -> HRESULT);
+windows_core::link!("shell32.dll" "system" fn SHDoDragDrop(window: HWND, data: *mut std::ffi::c_void, source: *mut std::ffi::c_void, may: u32, did: *mut u32) -> HRESULT);
 
 /// The list of apps is read again when it is older than this.
 const OLD: Duration = Duration::from_secs(60);
@@ -18,6 +21,9 @@ impl App {
         }
         self.close_peek();
         self.read_apps();
+        // Connects to the index, which takes longer than typing a word.
+        let _ = self.queries.send(String::new());
+        let _ = self.folder_jobs.send(Job::Folder(None));
         let px = (ICON * self.here.screen.scale).round() as i32;
         if px > self.shelf.px {
             self.shelf.icons.clear();
@@ -36,6 +42,7 @@ impl App {
         self.here.dock.hover.to = 0.0;
         self.close_peek();
         self.check_cover();
+        self.launcher_waits(FIRST_PATIENCE);
     }
 
     fn launcher_place(&self) -> Place {
@@ -60,12 +67,12 @@ impl App {
     }
 
     /// The list of apps is there.
-    pub(super) fn take_apps(&mut self, list: Vec<find::Entry>) {
+    pub(super) fn take_apps(&mut self, list: Vec<find::Entry>, places: Vec<files::Place>) {
         self.shelf.read = Some(Instant::now());
-        if list == self.shelf.list {
+        if list == self.shelf.list && places == self.shelf.places {
             return;
         }
-        self.shelf.list = list;
+        (self.shelf.list, self.shelf.places) = (list, places);
         self.each(|a| {
             let names = a.dock_names();
             if let Some(l) = &mut a.here.launch {
@@ -77,18 +84,26 @@ impl App {
         let shelf = &self.shelf;
         let first = find::favourites(&shelf.list, &shelf.used, &self.dock_names(), 6);
         let rest = (0..shelf.list.len()).filter(|i| !shelf.list[*i].dull).take(24);
-        let ids = first.into_iter().chain(rest).map(|i| shelf.list[i].id.clone()).collect();
-        self.want_icons(ids);
+        let missing = first.into_iter().chain(rest).map(|i| (shelf.list[i].id.clone(), shelf.list[i].path())).collect();
+        self.want_icons(missing);
     }
 
-    pub(super) fn want_icons(&mut self, ids: Vec<String>) {
+    /// Something for the launcher has come, if it is open.
+    pub(super) fn launcher_hears(&mut self, f: impl FnOnce(&mut Launcher, &Shelf)) {
+        if let Some(l) = &mut self.here.launch {
+            f(l, &self.shelf);
+            l.redraw();
+        }
+    }
+
+    pub(super) fn want_icons(&mut self, missing: Vec<Missing>) {
         if self.shelf.px == 0 {
             self.shelf.px = (ICON * self.here.screen.scale).round() as i32;
         }
-        for id in ids {
-            if !self.shelf.icons.contains_key(&id) {
-                self.shelf.icons.insert(id.clone(), None);
-                let _ = self.slow_jobs.send(Job::Tile(id, self.shelf.px));
+        for one in missing {
+            if !self.shelf.icons.contains_key(&one.0) {
+                self.shelf.icons.insert(one.0.clone(), None);
+                let _ = self.slow_jobs.send(Job::Tile(one, self.shelf.px));
             }
         }
     }
@@ -127,6 +142,46 @@ impl App {
         Ok(())
     }
 
+    /// Whether the cursor is on the launcher or on the dock below it.
+    fn at_launcher(&self) -> bool {
+        let (mut p, mut r) = (POINT::default(), RECT::default());
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            if let Some(l) = &self.here.launch {
+                let _ = GetWindowRect(l.window, &mut r);
+            }
+            PtInRect(&r, p).as_bool() || PtInRect(&self.here.pad_at, p).as_bool()
+        }
+    }
+
+    /// The cursor left. The launcher goes too if it does not come back.
+    pub(super) fn launcher_waits(&mut self, time: Duration) {
+        if let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) {
+            l.until = Some(Instant::now() + time);
+            self.timer(OUTSIDE, time.as_millis() as u32 + 10);
+        }
+    }
+
+    pub(super) fn launcher_stays(&mut self) {
+        if let Some(l) = &mut self.here.launch {
+            l.until = None;
+        }
+    }
+
+    pub(super) fn launcher_timer(&mut self) {
+        let there = self.at_launcher();
+        let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) else { return };
+        let Some(until) = l.until else { return };
+        if there {
+            l.until = None;
+        } else if let Some(left) = until.checked_duration_since(Instant::now()) {
+            self.launcher_waits(left);
+        } else {
+            l.close(true);
+            self.launcher_left();
+        }
+    }
+
     /// The dock may go away again.
     fn launcher_left(&mut self) {
         self.timer(LEAVE, STAY);
@@ -136,6 +191,14 @@ impl App {
     pub(super) fn handle_launcher(&mut self, m: Msg) {
         let Some(l) = self.here.launch.as_mut().filter(|l| !l.closing) else { return };
         let window = l.window;
+        match m.msg {
+            WM_MOUSELEAVE => self.launcher_waits(PATIENCE),
+            // Whoever types needs no cursor.
+            WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN => self.launcher_stays(),
+            _ => {}
+        }
+        let Some(l) = &mut self.here.launch else { return };
+        let asked = l.state.query.clone();
         let act = match m.msg {
             // Something else came to the front.
             WM_ACTIVATE if m.w.0 & 0xffff == 0 => {
@@ -163,17 +226,26 @@ impl App {
                 unsafe {
                     match m.msg {
                         WM_LBUTTONDOWN => drop(SetCapture(window)),
-                        WM_LBUTTONUP => drop(ReleaseCapture()),
+                        WM_LBUTTONUP => {
+                            let _ = ReleaseCapture();
+                            // While it was held, nothing told that the cursor left.
+                            self.track(window);
+                        }
                         WM_MOUSEMOVE => self.track(window),
                         _ => {}
                     }
                 }
-                if let Some(e) = carried.filter(|_| m.msg == WM_MOUSEMOVE && point(m.l).1 >= self.here.pad_at.top) {
-                    self.hand_over(e, m.l);
+                match carried.filter(|_| m.msg == WM_MOUSEMOVE) {
+                    Some((Load::App(e), _)) if point(m.l).1 >= self.here.pad_at.top => self.hand_over(e, m.l),
+                    Some((Load::File(f), true)) => return self.carry_out(&f),
+                    _ => {}
                 }
                 act
             }
         };
+        if let Some(l) = self.here.launch.as_ref().filter(|l| l.state.query != asked && l.state.seeking) {
+            let _ = self.queries.send(l.state.query.clone());
+        }
         self.launcher_act(act);
     }
 
@@ -195,6 +267,15 @@ impl App {
             }
             Act::Leave(how) => leave(how),
             Act::Menu(e, x, y) => return self.app_menu(window, e, x, y),
+            // With whatever this kind of file is opened. Folders go to the
+            // file manager that is the default.
+            Act::File(f) => apps::open(&f.path),
+            Act::Window(folder) => apps::open(&folder),
+            Act::FileMenu(f, x, y) => return self.file_menu(window, &f, x, y),
+            Act::Go(folder) => {
+                let _ = self.folder_jobs.send(Job::Folder(folder.clone()));
+                return self.launcher_hears(|l, shelf| l.state.go(folder, shelf));
+            }
         }
         if let Some(l) = &mut self.here.launch {
             l.close(back);
@@ -220,6 +301,64 @@ impl App {
             },
             _ => {}
         }
+        if !self.at_launcher() {
+            self.launcher_waits(PATIENCE);
+        }
+    }
+
+    fn file_menu(&mut self, window: HWND, f: &files::Item, x: i32, y: i32) {
+        const OPEN: usize = 1;
+        const FOLDER: usize = 2;
+        const KEEP: usize = 3;
+        let mut items = vec![(OPEN, if f.folder { "Open in a window" } else { "Open" }), (FOLDER, "Show the folder it is in")];
+        // What the dock can hold.
+        let pin = apps::pin_of(&f.path);
+        if pin.as_ref().is_some_and(|p| self.in_dock(p).is_none()) {
+            items.extend([(0, ""), (KEEP, "Keep in dock")]);
+        }
+        match (popup(window, x, y, &items), pin) {
+            (OPEN, _) => self.launcher_act(Act::File(f.clone())),
+            (FOLDER, _) => {
+                if let Some(up) = std::path::Path::new(&f.path).parent() {
+                    self.launcher_act(Act::Go(Some(up.to_string_lossy().into_owned())));
+                }
+            }
+            (KEEP, Some(pin)) => {
+                self.settings.pins.get_or_insert_default().push(pin);
+                settings::save(&self.settings);
+                self.refresh();
+            }
+            _ => {}
+        }
+        if !self.at_launcher() {
+            self.launcher_waits(PATIENCE);
+        }
+    }
+
+    /// A file was dragged out of the launcher, which makes room for it. Others
+    /// get a copy of it or a link: it never leaves its place this way.
+    fn carry_out(&mut self, f: &files::Item) {
+        if let Some(l) = &mut self.here.launch {
+            l.let_go();
+            l.close(true);
+            unsafe {
+                let _ = ShowWindow(l.window, SW_HIDE);
+                let _ = ReleaseCapture();
+            }
+        }
+        const COPY_OR_LINK: u32 = 1 | 4;
+        let drag = || unsafe {
+            OleInitialize(std::ptr::null()).ok()?;
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(&f.path), None)?;
+            let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+            let mut did = 0;
+            // Comes back when the mouse button is let go.
+            SHDoDragDrop(self.here.pad, data.as_raw(), std::ptr::null_mut(), COPY_OR_LINK, &mut did).ok()
+        };
+        if let Err(e) = drag() {
+            log!("dragging a file: {e}");
+        }
+        self.launcher_left();
     }
 
     /// Where the app is in the dock.

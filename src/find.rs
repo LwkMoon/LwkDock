@@ -154,6 +154,7 @@ pub enum Hit {
     Page(&'static Page),
     /// What a sum comes to.
     Sum(String),
+    File(crate::files::Item),
 }
 
 pub fn search(list: &[Entry], used: &Used, query: &str, most: usize) -> Vec<Hit> {
@@ -318,6 +319,7 @@ mod tests {
                 Hit::App(i) => l[*i].name.clone(),
                 Hit::Page(p) => format!("[{}]", p.name),
                 Hit::Sum(s) => format!("={s}"),
+                Hit::File(f) => f.name.clone(),
             })
             .collect()
     }
